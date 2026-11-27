@@ -220,6 +220,157 @@ public class MarketDataService : IDisposable
     private DateTime _instrumentsStockCacheTime;
     private readonly SemaphoreSlim _instrumentsGate = new(1, 1);
 
+    // 股本/上市日期 enrich 结果(symbol → 信息), 由 EnrichLoop 低频逐股拉 FinanceInfo。
+    // TSP 维表契约需要 listing_date/total_shares/float_shares(换手率与市值回退源),
+    // 通达信代码表协议不携带, 只能逐股 FinanceInfo 获取(全市场 34 并发约 2-3 分钟)。
+    private readonly Dictionary<string, (double? IpoYmd, double? TotalShares, double? FloatShares)>
+        _stockShareInfo = new();
+
+    /// <summary>涨跌停限制(百分点)。按号段规则: 科创板/创业板 20%, 北交所 30%, 主板 10%, ST 5%。</summary>
+    private static double ComputeLimit(string code, string name, string exchange)
+    {
+        if (exchange == "BJ") return 30;
+        if (code.StartsWith("68")) return 20;   // 科创板(ST 不适用 5% 特例)
+        if (code.StartsWith("30")) return 20;   // 创业板注册制
+        if (name.Contains("ST") || name.Contains("退")) return 5;
+        return 10;
+    }
+
+    /// <summary>构建单个维表行(字典形态, 便于 enrich 后填充 ext)。</summary>
+    private Dictionary<string, object?> BuildInstrumentRow(
+        string symbol, string name, string code, string exchange, string assetType,
+        sbyte decimals, double? ipoYmd = null, double? totalShares = null, double? floatShares = null)
+    {
+        var ext = new Dictionary<string, object?>();
+        if (assetType == "stock")
+        {
+            // tick_size 从代码表 Decimal 推导(2 → 0.01); 涨跌停为百分点数值(10 表示 10%)
+            ext["tick_size"] = decimals > 0 ? Math.Pow(10, -decimals) : 0.01;
+            var limit = ComputeLimit(code, name, exchange);
+            ext["limit_up"] = limit;
+            ext["limit_down"] = limit;
+            ext["listing_date"] = FormatYmd(ipoYmd);
+            ext["total_shares"] = totalShares;
+            ext["float_shares"] = floatShares;
+        }
+        var row = new Dictionary<string, object?>
+        {
+            ["symbol"] = symbol,
+            ["name"] = name,
+            ["code"] = code,
+            ["exchange"] = exchange,
+            ["region"] = "CN",
+            ["type"] = assetType,
+            ["asset_type"] = assetType,
+            ["source"] = "tdx",
+        };
+        if (ext.Count > 0)
+        {
+            row["ext"] = ext;
+        }
+        return row;
+    }
+
+    /// <summary>yyyyMMdd 数值 → "yyyy-MM-dd"(非法/空返回 null)。</summary>
+    private static string? FormatYmd(double? ymd)
+    {
+        if (ymd is not > 19000101)
+        {
+            return null;
+        }
+        var v = ymd.Value;
+        return $"{(long)v / 10000:D4}-{(long)v / 100 % 100:D2}-{(long)v % 100:D2}";
+    }
+
+    /// <summary>维表行(字典)取字符串字段, 兼容旧匿名对象形态。</summary>
+    private static string RowStr(object row, string key) =>
+        row is Dictionary<string, object?> d && d.TryGetValue(key, out var v)
+            ? (string?)v ?? "" : "";
+
+    /// <summary>
+    /// 股本 enrich 循环: 低频(启动后 90 秒首轮 + 每日 06:40)对全市场股票逐股拉 FinanceInfo,
+    /// 补 ext 的 listing_date/total_shares/float_shares, 完成后失效缓存并重建落盘。
+    /// 北交所无 FinanceInfo 协议支持, 保持 null(TSP 按契约容忍缺失)。
+    /// </summary>
+    public async Task StartInstrumentsEnrichLoopAsync(CancellationToken ct)
+    {
+        var lastRunDate = DateTime.MinValue;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(90), ct);
+                var today = DateTime.Today;
+                if (lastRunDate == today)
+                {
+                    var next = today.AddDays(1).AddHours(6).AddMinutes(40);
+                    var wait = next - DateTime.Now;
+                    if (wait > TimeSpan.Zero)
+                    {
+                        await Task.Delay(wait, ct);
+                    }
+                    today = DateTime.Today;
+                }
+                lastRunDate = today;
+                await EnrichStockShareInfoAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("股本 enrich 循环异常(忽略): {Msg}", e.Message);
+                await Task.Delay(TimeSpan.FromMinutes(10), ct);
+            }
+        }
+    }
+
+    private async Task EnrichStockShareInfoAsync(CancellationToken ct)
+    {
+        // 先确保基础维表已建(磁盘缓存命中则秒回)
+        var rows = await GetInstrumentsAsync("stock", ct);
+        var symbols = rows
+            .Select(r => (string)((Dictionary<string, object?>)r)["symbol"]!)
+            .Where(s => !s.EndsWith(".BJ"))
+            .ToList();
+        if (symbols.Count == 0)
+        {
+            return;
+        }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var enriched = await SendParallelAsync(symbols.ToArray(), async (conn, sym, token) =>
+        {
+            var (code, _) = ParseSymbol(sym);
+            var fi = await conn.GetFinanceInfoAsync(code, token);
+            return new object[] { sym, fi.IpoDate, fi.ZongGuBen, fi.LiuTongGuBen };
+        }, ct);
+        var updated = 0;
+        lock (_stockShareInfo)
+        {
+            foreach (var item in enriched)
+            {
+                if (item is not object[] a || a.Length < 4) continue;
+                var sym = (string)a[0];
+                var ipo = Convert.ToDouble(a[1]);
+                var total = Convert.ToDouble(a[2]);
+                var floatShares = Convert.ToDouble(a[3]);
+                if (total is > 0)
+                {
+                    _stockShareInfo[sym] = (ipo is > 19000101 ? ipo : null, total, floatShares);
+                    updated++;
+                }
+            }
+        }
+        // 失效缓存 → 重建(带 ext 完整字段) → 写磁盘缓存, TSP 侧 tickflow 路由即可取到
+        _instrumentsStockCache = null;
+        _instrumentsStockCacheTime = DateTime.MinValue;
+        await GetInstrumentsAsync("stock", CancellationToken.None);
+        _logger.LogInformation(
+            "股本 enrich 完成: {Updated}/{Total} 只, 耗时 {Sec:F0}s, 维表已重烘落盘",
+            updated, symbols.Count, sw.Elapsed.TotalSeconds);
+    }
+
     public async Task<List<object>> GetInstrumentsAsync(string assetType, CancellationToken ct)
     {
         if (assetType == "stock" && _instrumentsStockCache != null &&
@@ -257,7 +408,8 @@ public class MarketDataService : IDisposable
             var suffix = ex == Exchange.SH ? "SH" : ex == Exchange.SZ ? "SZ" : "BJ";
             foreach (var code in resp.List)
             {
-                var full = ex.Abbr() + code.Symbol;
+                var full = ex.Abbr() + code.Symbol;   // sh600000 形态, 仅供号段过滤
+                var symbol = $"{code.Symbol}.{suffix}"; // 600000.SH 形态, TSP 契约
                 var kind = assetType;
                 if (assetType == "stock")
                 {
@@ -281,15 +433,15 @@ public class MarketDataService : IDisposable
                         continue;
                     }
                 }
-                result.Add(new
+                if (_stockShareInfo.TryGetValue(symbol, out var si))
                 {
-                    symbol = $"{code.Symbol}.{suffix}",
-                    name = code.Name,
-                    code = code.Symbol,
-                    exchange = suffix,
-                    asset_type = kind,
-                    source = "tdx",
-                });
+                    result.Add(BuildInstrumentRow(symbol, code.Name, code.Symbol, suffix, kind,
+                        code.Decimal, si.IpoYmd, si.TotalShares, si.FloatShares));
+                }
+                else
+                {
+                    result.Add(BuildInstrumentRow(symbol, code.Name, code.Symbol, suffix, kind, code.Decimal));
+                }
             }
         }
         result.AddRange(bjList);
@@ -299,12 +451,15 @@ public class MarketDataService : IDisposable
             _instrumentsStockCacheTime = DateTime.UtcNow;
             // 三市计数对账日志: TSP 维表曾出现 2826(实际 5584)的同步缺失,
             // 此日志用于快速判定缺口在 tdxsharp 还是 TSP 同步侧
+            static string Ex(object? r) =>
+                r is Dictionary<string, object?> d && d.TryGetValue("exchange", out var e)
+                    ? (string?)e ?? "" : "";
             _logger.LogInformation(
                 "股票维表刷新: 共 {Total} (SH {SH} / SZ {SZ} / BJ {BJ})",
                 result.Count,
-                result.Count(x => (string)((dynamic)x).exchange == "SH"),
-                result.Count(x => (string)((dynamic)x).exchange == "SZ"),
-                result.Count(x => (string)((dynamic)x).exchange == "BJ"));
+                result.Count(x => Ex(x) == "SH"),
+                result.Count(x => Ex(x) == "SZ"),
+                result.Count(x => Ex(x) == "BJ"));
             WriteInstrumentsDiskCache(result);
         }
         return result;
@@ -364,15 +519,8 @@ public class MarketDataService : IDisposable
         var files = await SendAsync(c => c.GetZhbFilesAsync(ct), ct, timeoutSec: 120);
         var bj = ReportParser.ParseTdxBjMore(
             files.GetValueOrDefault(ReportFiles.TdxBjMore, Array.Empty<byte>()));
-        var result = bj.Select(c => (object)new
-        {
-            symbol = $"{c.Symbol}.BJ",
-            name = c.Name,
-            code = c.Symbol,
-            exchange = "BJ",
-            asset_type = "stock",
-            source = "tdx",
-        }).ToList();
+        var result = bj.Select(c => (object)BuildInstrumentRow(
+            $"{c.Symbol}.BJ", c.Name, c.Symbol, "BJ", "stock", 2)).ToList();
         _bjCache = result;
         return result;
     }
@@ -535,7 +683,7 @@ public class MarketDataService : IDisposable
                 }
             }
             var symbols = await GetInstrumentsAsync("stock", ct);
-            var codes = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+            var codes = symbols.Select(x => RowStr(x, "symbol")).ToList();
             var list = new List<object>();
             const int batch = 80;
             const int parallelBatches = 50;
@@ -624,7 +772,7 @@ public class MarketDataService : IDisposable
             try
             {
                 var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
-                var codes = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+                var codes = symbols.Select(x => RowStr(x, "symbol")).ToList();
                 var list = new List<object>();
                 const int batch = 80;
                 var batchGate = new SemaphoreSlim(50, 50);
@@ -731,7 +879,7 @@ public class MarketDataService : IDisposable
             {
                 await Task.Delay(TimeSpan.FromMinutes(5)); // 避开启动预热窗口
                 var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
-                var codes = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+                var codes = symbols.Select(x => RowStr(x, "symbol")).ToList();
                 var done = 0;
                 var fetched = 0;
                 foreach (var sym in codes)
@@ -980,7 +1128,7 @@ public class MarketDataService : IDisposable
                     }
                     var t0 = DateTime.Now;
                     var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
-                    var codes = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+                    var codes = symbols.Select(x => RowStr(x, "symbol")).ToList();
                     var chunks = new List<string[]>();
                     for (int i = 0; i < codes.Count; i += 80)
                     {
@@ -1709,6 +1857,8 @@ public class MarketDataService : IDisposable
                     SetIfAbsent(row, "admin_expense", D(l.Latest, "lyb_glfy"));
                     SetIfAbsent(row, "rd_expense", D(l.Latest, "lyb_yffy"));
                     SetIfAbsent(row, "financial_expense", D(l.Latest, "lyb_cwfy"));
+                    SetIfAbsent(row, "non_operating_income", D(l.Latest, "lyb_jyywsr"));    // 加:营业外收入
+                    SetIfAbsent(row, "non_operating_expense", D(l.Latest, "lyb_jyywzc"));   // 减:营业外支出
                     SetIfAbsent(row, "income_tax", D(l.Latest, "lyb_jsds"));
                     SetIfAbsent(row, "net_income_attributable", D(l.Latest, "lyb_gsymgsgddjlr"));
                     SetIfAbsent(row, "net_income_deducted", D(z?.Latest, "zyzb_kfjlr"));    // 扣非净利

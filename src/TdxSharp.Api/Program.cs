@@ -269,6 +269,11 @@ string TfType(string assetType) => assetType switch
     _ => "stock",
 };
 
+// 维表行(字典)取字符串字段——行已从匿名对象改为 Dictionary 形态以携带 ext
+static string RowStr(object row, string key) =>
+    row is Dictionary<string, object?> d && d.TryGetValue(key, out var v)
+        ? (string?)v ?? "" : "";
+
 app.MapGet("/v1/exchanges", async (MarketDataService svc, CancellationToken ct) =>
 {
     try
@@ -278,7 +283,7 @@ app.MapGet("/v1/exchanges", async (MarketDataService svc, CancellationToken ct) 
         {
             exchange = ex,
             region = "CN",
-            count = data.Count(x => (string)((dynamic)x).exchange == ex),
+            count = data.Count(x => RowStr(x, "exchange") == ex),
         }).ToList();
         return Results.Ok(new { data = byEx });
     }
@@ -332,10 +337,12 @@ app.MapGet("/v1/exchanges/{exchange}/instruments",
                 symbol = (string?)n["symbol"],           // 已是 601666.SH 形态
                 code = (string?)n["code"],
                 exchange = (string?)n["exchange"],
-                region = "CN",
+                region = (string?)n["region"] ?? "CN",
                 name = (string?)n["name"],
                 type = TfType(assetType),
-                ext = (object?)null,
+                // TSP _flatten_instruments 从 ext 取 listing_date/total_shares/
+                // float_shares/tick_size/limit_up/limit_down —— 直接透传维表行的 ext
+                ext = n["ext"],
             })
             .ToList();
         return Results.Ok(new { data, count = data.Count, exchange });
@@ -794,6 +801,22 @@ _ = Task.Run(async () =>
     catch (Exception e)
     {
         app.Logger.LogWarning("启动预热失败（首次请求将按需重建）: {Msg}", e.Message);
+    }
+});
+
+// 股本 enrich 循环（fire-and-forget）: 启动 90 秒后 + 每日 06:40, 逐股 FinanceInfo
+// 补维表 ext 的 listing_date/total_shares/float_shares(TSP 契约字段)。
+// 全市场 34 并发约 2-3 分钟, 完成后重烘维表缓存落盘; 失败不中断循环。
+_ = Task.Run(async () =>
+{
+    try
+    {
+        var svc = app.Services.GetRequiredService<MarketDataService>();
+        await svc.StartInstrumentsEnrichLoopAsync(app.Lifetime.ApplicationStopping);
+    }
+    catch (Exception e)
+    {
+        app.Logger.LogWarning("股本 enrich 循环退出: {Msg}", e.Message);
     }
 });
 
