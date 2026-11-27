@@ -2355,7 +2355,7 @@ public class MarketDataService : IDisposable
     private async Task<List<object>> GetAdjFactorsOneAsync(string symbol, DateTime? start,
         DateTime? end, CancellationToken ct)
     {
-        var allEvents = await GetAdjEventsCachedAsync(symbol, ct);
+        var allEvents = await GetAdjEventsCachedAsync(symbol, start, end, ct);
         // 区间过滤(契约: 每次请求完整返回所给区间内的事件)
         var rows = allEvents
             .Where(e => (!start.HasValue || e.Day >= start.Value.Date) &&
@@ -2377,46 +2377,64 @@ public class MarketDataService : IDisposable
         return rows;
     }
 
-    // adj_factor 事件缓存: 除权事件静态不变(仅新事件追加), GBBQ + 10 年日K 拉取约 1 秒,
-    // 缓存后重复请求毫秒级(TSP 同步按 batch 20 股滚动请求, 命中率高)
+    // adj_factor 事件缓存: 除权事件静态不变(仅新事件追加), GBBQ+日K 拉取约 1 秒,
+    // 缓存后重复请求毫秒级。缓存行带 CoveredFrom(日K窗口起点): 区间感知拉取 ——
+    // 请求 start 落在缓存覆盖范围内即命中(增量同步小区间只需拉小窗口日K)。
     private readonly System.Collections.Concurrent.ConcurrentDictionary<
-        string, Lazy<Task<(DateTime Time, List<AdjEvent> Events)>>> _adjCache = new();
+        string, Lazy<Task<(DateTime Time, DateTime CoveredFrom, List<AdjEvent> Events)>>> _adjCache = new();
     private static readonly TimeSpan AdjCacheTtl = TimeSpan.FromHours(6);
 
     private sealed record AdjEvent(DateTime Day, double Ratio);
 
-    private async Task<List<AdjEvent>> GetAdjEventsCachedAsync(string symbol, CancellationToken ct)
+    private async Task<List<AdjEvent>> GetAdjEventsCachedAsync(string symbol, DateTime? start,
+        DateTime? end, CancellationToken ct)
     {
+        // 请求的有效覆盖下界: 无 start 时等效为 2600 根日K窗口起点(协议上限 ~10.6 年)
+        var today = DateTime.Today;
+        var needFrom = start.HasValue
+            ? start.Value.Date
+            : today.AddDays(-2600);
         while (true)
         {
             var lazy = _adjCache.GetOrAdd(symbol,
-                _ => new Lazy<Task<(DateTime, List<AdjEvent>)>>(() => FetchAdjEventsAsync(symbol)));
-            var (time, events) = await lazy.Value;
-            if (DateTime.UtcNow - time < AdjCacheTtl)
+                _ => new Lazy<Task<(DateTime, DateTime, List<AdjEvent>)>>(
+                    () => FetchAdjEventsAsync(symbol, needFrom)));
+            var (time, coveredFrom, events) = await lazy.Value;
+            if (DateTime.UtcNow - time < AdjCacheTtl && coveredFrom <= needFrom)
             {
                 return events;
             }
-            // 过期: 移除重建(下一次 GetOrAdd 重新拉取)
+            // 过期 或 缓存覆盖范围不足(上次小区间, 本次更早的 start) → 移除重建
             _adjCache.TryRemove(symbol, out _);
         }
     }
 
-    private async Task<(DateTime Time, List<AdjEvent> Events)> FetchAdjEventsAsync(string symbol)
+    private async Task<(DateTime Time, DateTime CoveredFrom, List<AdjEvent> Events)> FetchAdjEventsAsync(
+        string symbol, DateTime? start)
     {
         try
         {
+            var today = DateTime.Today;
+            // 日K count 区间感知: 无 start 拉满 2600 根; 有 start 只拉 (today-start)+15 根
+            // (区间前一日收盘需入窗, +15 缓冲), 下限 30 根
+            var count = start.HasValue
+                ? Math.Clamp((today - start.Value.Date).Days + 15, 30, 2600)
+                : 2600;
+            var coveredFrom = today.AddDays(-count);
             var (code, _) = ParseSymbol(symbol);
             var gbbq = await SendAsync(c => c.GetGbbqAsync(code, CancellationToken.None), CancellationToken.None);
             var events = gbbq.List
                 .Where(g => g.IsXRXD())
                 .Select(g => g.XrxD())
+                // 事件先按 coveredFrom 预过滤: 窗口外事件配不出价, 不进入输出
+                .Where(x => x.Time.Date > coveredFrom)
                 .OrderBy(x => x.Time)
                 .ToList();
             var list = new List<AdjEvent>();
             if (events.Count > 0)
             {
-                // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用，~10.6 年）
-                var daily = await SendAsync(c => c.GetKlineDayAllAsync(code, 2600, CancellationToken.None),
+                // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用）
+                var daily = await SendAsync(c => c.GetKlineDayAllAsync(code, count, CancellationToken.None),
                     CancellationToken.None, timeoutSec: 60);
                 var closes = daily.List
                     .Where(k => k.Close > 0)
@@ -2439,7 +2457,7 @@ public class MarketDataService : IDisposable
                     }
                     if (prevDay == null)
                     {
-                        continue; // 日K窗口未覆盖（远古事件），跳过不伪造
+                        continue; // 日K窗口未覆盖（窗口起点当日事件），跳过不伪造
                     }
                     var p = closes[prevDay.Value];
                     // 交易所除权参考价: (P*10 − Fenhong + Peigu·Peigujia) / (10 + Songzhuangu + Peigu)
@@ -2476,13 +2494,14 @@ public class MarketDataService : IDisposable
                     list.Add(new AdjEvent(exd, factor));
                 }
             }
-            return (DateTime.UtcNow, list);
+            return (DateTime.UtcNow, coveredFrom, list);
         }
         catch (Exception e)
         {
             // 失败短缓存 5 分钟(近似立即过期), 避免反复打失败请求又不至于长时间拿不到数据
             _logger.LogWarning("adj_factor {Sym} 拉取失败(5 分钟后重试): {Msg}", symbol, e.Message);
-            return (DateTime.UtcNow - AdjCacheTtl + TimeSpan.FromMinutes(5), new List<AdjEvent>());
+            return (DateTime.UtcNow - AdjCacheTtl + TimeSpan.FromMinutes(5),
+                DateTime.MaxValue, new List<AdjEvent>());
         }
     }
 
