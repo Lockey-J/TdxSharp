@@ -64,126 +64,192 @@ app.MapGet("/", () => Results.Text("""
     <title>TdxSharp.Api 快速测试</title>
     <style>
       :root{color-scheme:light dark}
-      body{font-family:system-ui,"Segoe UI",sans-serif;max-width:960px;margin:24px auto;padding:0 16px;line-height:1.55;background:#f8fafc;color:#0f172a}
-      h1{margin:8px 0 2px} .sub{color:#64748b;margin-bottom:18px;font-size:14px}
-      .card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px 16px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.05)}
-      .card h2{font-size:16px;margin:0 0 4px} .desc{font-size:12.5px;color:#64748b;margin:0 0 10px}
-      .row{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end}
-      .field{display:flex;flex-direction:column;font-size:12px;gap:3px}
+      body{font-family:system-ui,"Segoe UI",sans-serif;max-width:1280px;margin:0 auto;padding:0 16px;line-height:1.55;background:#f1f5f9;color:#0f172a}
+      header{position:sticky;top:0;z-index:10;background:#f1f5f9ee;backdrop-filter:blur(6px);border-bottom:1px solid #e2e8f0;padding:10px 0 8px}
+      h1{margin:0;font-size:18px;display:inline}
+      .sub{color:#64748b;font-size:12.5px;margin:4px 0 6px}
+      .nav{display:flex;flex-wrap:wrap;gap:6px}
+      .nav a{font-size:12px;padding:3px 10px;border-radius:999px;background:#e2e8f0;color:#334155;text-decoration:none}
+      .nav a:hover{background:#cbd5e1}
+      section{margin-top:22px}
+      section>h2{font-size:15px;margin:0 0 10px;padding-left:8px;border-left:4px solid #2563eb;color:#1e293b}
+      .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(560px,1fr));gap:12px}
+      .card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;box-shadow:0 1px 2px rgba(0,0,0,.04);display:flex;flex-direction:column}
+      .card h3{font-size:14px;margin:0 0 2px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+      .card h3 code{font-size:11px;color:#94a3b8;font-weight:400}
+      .desc{font-size:12px;color:#64748b;margin:0 0 8px}
+      .row{display:flex;flex-wrap:wrap;gap:6px;align-items:flex-end}
+      .field{display:flex;flex-direction:column;font-size:11.5px;gap:2px}
       .field label{color:#475569}
-      input,select{padding:6px 9px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;min-width:130px;background:#fff;color:#0f172a}
-      button{padding:7px 16px;border:0;border-radius:6px;background:#2563eb;color:#fff;font-size:13px;cursor:pointer}
+      input,select{padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12.5px;min-width:110px;background:#fff;color:#0f172a}
+      button{padding:6px 14px;border:0;border-radius:6px;background:#2563eb;color:#fff;font-size:12.5px;cursor:pointer}
       button:hover{background:#1d4ed8} button:disabled{background:#94a3b8;cursor:wait}
-      pre{background:#0f172a;color:#e2e8f0;padding:10px 12px;border-radius:8px;font-size:12px;overflow:auto;max-height:320px;margin:10px 0 0;white-space:pre-wrap;word-break:break-all}
+      pre{background:#0f172a;color:#e2e8f0;padding:8px 10px;border-radius:8px;font-size:11.5px;overflow:auto;max-height:300px;margin:8px 0 0;white-space:pre-wrap;word-break:break-all}
       .ok{color:#16a34a;font-weight:600}.bad{color:#dc2626;font-weight:600}.slow{color:#d97706;font-weight:600}
-      .meta{font-size:12px;color:#64748b;margin:6px 0 0}
-      @media (prefers-color-scheme:dark){body{background:#0b1220;color:#e2e8f0}.card{background:#111a2e;border-color:#1e293b}input,select{background:#0b1220;color:#e2e8f0;border-color:#334155}pre{background:#060b18}}
+      .meta{font-size:11.5px;color:#64748b;margin:6px 0 0;word-break:break-all}
+      footer{margin:28px 0 18px;font-size:12px;color:#94a3b8}
+      @media (prefers-color-scheme:dark){
+        body{background:#0b1220;color:#e2e8f0}header{background:#0b1220ee;border-color:#1e293b}
+        .nav a{background:#1e293b;color:#cbd5e1}.nav a:hover{background:#334155}
+        section>h2{color:#e2e8f0}
+        .card{background:#111a2e;border-color:#1e293b}input,select{background:#0b1220;color:#e2e8f0;border-color:#334155}
+        pre{background:#060b18}footer{color:#475569}
+      }
     </style></head>
     <body>
-    <h1>📈 TdxSharp.Api</h1>
-    <p class="sub">通达信行情 API 快速测试 · symbol 格式 <code>600519.SH / 000001.SZ / 920001.BJ</code> · 响应格式 <code>{"ok":true,"data":[...]}</code></p>
-    <div id="cards"></div>
-    <p class="meta">提示：realtime_all 为全市场快照（约 30-90 秒）；minute 的日期为空取当日；非交易日返回空数组。</p>
+    <header>
+      <h1>📈 TdxSharp.Api 快速测试</h1>
+      <p class="sub">symbol 格式 <code>600519.SH / 000001.SZ / 920001.BJ</code> · 响应格式 <code>{"ok":true,"data":[...]}</code> · 点击分组跳转</p>
+      <nav class="nav" id="nav"></nav>
+    </header>
+    <main id="sections"></main>
+    <footer>提示：realtime_all 为全市场快照（约 30-90 秒，60 秒缓存）；minute/history_minute 日期为空取当日；financial 支持五表选择与 latest 参数；非交易日返回空数组。</footer>
     <script>
     const EP = [
-      {name:"实时行情 realtime", desc:"五档合并快照，支持逗号分隔批量", path:"/api/realtime",
-       params:[{key:"symbols",label:"代码",val:"600519.SH,000001.SZ",w:260}]},
-      {name:"五档盘口 depth5", desc:"买一至买五 / 卖一至卖五", path:"/api/depth5",
-       params:[{key:"symbols",label:"代码",val:"600519.SH",w:260}]},
-      {name:"日线 K 线 daily", desc:"全量历史，API 内自动分页", path:"/api/daily",
+      // —— 行情数据 ——
+      {group:"行情数据", name:"实时行情 realtime", desc:"五档合并快照，支持逗号分隔批量", path:"/api/realtime",
+       params:[{key:"symbols",label:"代码(批量逗号分隔)",val:"600519.SH,000001.SZ",w:240}]},
+      {group:"行情数据", name:"五档盘口 depth5", desc:"买一至买五 / 卖一至卖五，支持批量", path:"/api/depth5",
+       params:[{key:"symbols",label:"代码(批量逗号分隔)",val:"600519.SH",w:240}]},
+      {group:"行情数据", name:"日线 daily", desc:"全量历史，API 内自动分页", path:"/api/daily",
        params:[{key:"symbol",label:"代码",val:"600519.SH"},
-               {key:"start_time",label:"开始日期",type:"date",val:""},
-               {key:"end_time",label:"结束日期",type:"date",val:""}]},
-      {name:"1 分钟线 minute", desc:"分笔合成 OHLC；日期为空取当日", path:"/api/minute",
+               {key:"start_time",label:"开始日期(可选)",type:"date",val:""},
+               {key:"end_time",label:"结束日期(可选)",type:"date",val:""}]},
+      {group:"行情数据", name:"1 分钟线 minute", desc:"分笔合成 OHLC；日期为空取当日，也支持起止区间", path:"/api/minute",
        params:[{key:"symbol",label:"代码",val:"600519.SH"},
-               {key:"date",label:"日期(可选)",type:"date",val:""}]},
-      {name:"复权因子 adj_factor", desc:"纯乘法因子（送转精确）", path:"/api/adj_factor",
-       params:[{key:"symbol",label:"代码",val:"600519.SH"}]},
-      {name:"财务信息 financial", desc:"股本/净利润/净资产/股东户数", path:"/api/financial",
-       params:[{key:"symbols",label:"代码",val:"600519.SH",w:260}]},
-      {name:"代码表 instruments", desc:"按类型过滤股票/ETF/指数", path:"/api/instruments",
-       params:[{key:"asset_type",label:"类型",type:"select",val:"stock",opts:["stock","etf","index"]}]},
-      {name:"全市场快照 realtime_all", desc:"全部 A 股一次返回（慢，60 秒缓存）", path:"/api/realtime_all", params:[]},
-      {name:"分时图 history_minute", desc:"价格快照序列（非 OHLC）；日期为空取当日", path:"/api/history_minute",
+               {key:"date",label:"日期(可选)",type:"date",val:""},
+               {key:"start_time",label:"开始(可选)",type:"date",val:""},
+               {key:"end_time",label:"结束(可选)",type:"date",val:""}]},
+      {group:"行情数据", name:"分时图 history_minute", desc:"价格快照序列（非 OHLC）；日期为空取当日", path:"/api/history_minute",
        params:[{key:"symbols",label:"代码",val:"600519.SH"},
                {key:"date",label:"日期(可选)",type:"date",val:""}]},
-      {name:"前复权日线 kline_qfq", desc:"仿射复权，对齐通达信桌面端", path:"/api/kline_qfq",
-       params:[{key:"symbol",label:"代码",val:"600519.SH"},
-               {key:"start_time",label:"开始日期",type:"date",val:"2026-01-01"},
-               {key:"end_time",label:"结束日期",type:"date",val:""}]},
-      {name:"后复权日线 kline_hfq", desc:"同上，后复权", path:"/api/kline_hfq",
-       params:[{key:"symbol",label:"代码",val:"600519.SH"},
-               {key:"start_time",label:"开始日期",type:"date",val:"2026-01-01"},
-               {key:"end_time",label:"结束日期",type:"date",val:""}]},
-      {name:"集合竞价 call_auction", desc:"逐笔集合竞价（9:15-9:25）", path:"/api/call_auction",
-       params:[{key:"symbols",label:"代码",val:"600519.SH"}]},
-      {name:"F10 公司资料 company", desc:"分类目录（公司概况/财务分析…）", path:"/api/company",
+      {group:"行情数据", name:"复权因子 adj_factor", desc:"纯乘法因子（送转精确；分红建议前复权价）", path:"/api/adj_factor",
        params:[{key:"symbol",label:"代码",val:"600519.SH"}]},
-      {name:"板块成分 blocks", desc:"block 文件 + tdxzs 回填指数代码", path:"/api/blocks",
-       params:[{key:"file",label:"板块文件",type:"select",val:"block_gn.dat",opts:["block_gn.dat","block_zs.dat","block_fg.dat","block_hy.dat","block.dat"]}]},
-      {name:"zhb 配置解析", desc:"tdxzs/tdxbk/tdxhy/spblock/stat/stat2/xgsg/bjmore", path:"/api/zhb",
-       params:[{key:"part",label:"配置项",type:"select",val:"tdxzs",opts:["tdxzs","tdxbk","tdxhy","spblock","stat","stat2","xgsg","bjmore"]}]},
-      {name:"扩展行情·市场表", desc:"期货/港股/外盘市场列表（7727）", path:"/api/ex/markets", params:[]},
-      {name:"扩展行情·五档 ex_quote", desc:"单品种五档（原始报价单位）", path:"/api/ex/quote",
-       params:[{key:"market",label:"市场号",type:"number",val:"8"},
-               {key:"code",label:"代码",val:"IF2609"}]},
-      {name:"扩展行情·K线 ex_bars", desc:"category: 0日 1月 2周 3时 4分 5分5 6分15 7分30 8分60", path:"/api/ex/bars",
-       params:[{key:"category",label:"周期",type:"number",val:"0"},
-               {key:"market",label:"市场号",type:"number",val:"8"},
-               {key:"code",label:"代码",val:"IF2609"},
-               {key:"count",label:"数量",type:"number",val:"50"}]},
-      {name:"扩展行情·分时 ex_minute", desc:"当日分时", path:"/api/ex/minute",
-       params:[{key:"market",label:"市场号",type:"number",val:"8"},
-               {key:"code",label:"代码",val:"IF2609"}]},
-      {name:"扩展行情·分笔 ex_trade", desc:"当日分笔成交", path:"/api/ex/trade",
-       params:[{key:"market",label:"市场号",type:"number",val:"8"},
-               {key:"code",label:"代码",val:"IF2609"}]},
-      {name:"F10·TQLEX 原始探测", desc:"通达信 F10 财务接口直连（不落库，看返回结构）", path:"/api/f10/tqlex",
+      {group:"行情数据", name:"前复权日线 kline_qfq", desc:"仿射复权，对齐通达信桌面端", path:"/api/kline_qfq",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"start_time",label:"开始日期",type:"date",val:"2026-01-01"},
+               {key:"end_time",label:"结束日期(可选)",type:"date",val:""}]},
+      {group:"行情数据", name:"后复权日线 kline_hfq", desc:"同上，后复权", path:"/api/kline_hfq",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"start_time",label:"开始日期",type:"date",val:"2026-01-01"},
+               {key:"end_time",label:"结束日期(可选)",type:"date",val:""}]},
+      {group:"行情数据", name:"集合竞价 call_auction", desc:"逐笔集合竞价（9:15-9:25）", path:"/api/call_auction",
+       params:[{key:"symbols",label:"代码",val:"600519.SH"}]},
+      {group:"行情数据", name:"全市场快照 realtime_all", desc:"全部 A 股一次返回（慢，60 秒缓存）", path:"/api/realtime_all", params:[]},
+      {group:"行情数据", name:"代码表 instruments", desc:"按类型过滤股票/ETF/指数", path:"/api/instruments",
+       params:[{key:"asset_type",label:"类型",type:"select",val:"stock",opts:["stock","etf","index"]}]},
+      // —— 财务 F10 ——
+      {group:"财务 F10", name:"财务五表 financial", desc:"TSP 五表契约(metrics/income/balance_sheet/cash_flow/shares)，F10 库全期历史", path:"/api/financial",
+       params:[{key:"symbols",label:"代码",val:"600519.SH",w:200},
+               {key:"table",label:"表",type:"select",val:"metrics",opts:["metrics","income","balance_sheet","cash_flow","shares"]},
+               {key:"latest",label:"仅最新(latest)",type:"select",val:"",opts:["","true","false"]}]},
+      {group:"财务 F10", name:"F10 公司资料目录 company", desc:"分类目录（公司概况/财务分析…）", path:"/api/company",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"}]},
+      {group:"财务 F10", name:"F10 文件内容 company_content", desc:"按文件名取 F10 正文分段", path:"/api/company_content",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"filename",label:"文件名",val:"",w:180},
+               {key:"start",label:"起始偏移(可选)",type:"number",val:""},
+               {key:"length",label:"长度(可选)",type:"number",val:""}]},
+      {group:"财务 F10", name:"F10·TQLEX 原始探测", desc:"通达信 F10 财务接口直连（不落库，看返回结构）", path:"/api/f10/tqlex",
        params:[{key:"symbol",label:"代码",val:"600519.SH"},
                {key:"table",label:"表",type:"select",val:"zyzb",opts:["zyzb","zcfzb","lyb","xjllb","gbjg"]}]},
-      {name:"F10·单股采集落库", desc:"5 表全量采集并 upsert 到 cw_f10（POST，幂等）", path:"/api/f10/collect",
+      {group:"财务 F10", name:"F10·单股采集落库", desc:"5 表全量采集并 upsert 到 cw_f10（POST，幂等）", path:"/api/f10/collect",
        method:"POST",
        params:[{key:"__path",label:"代码",val:"600519.SH",w:200}],
        buildPath:(p)=>{const s=p["__path"].trim();return "/api/f10/collect/"+encodeURIComponent(s);}},
-      {name:"F10·手动增量扫描", desc:"全市场扫披露差异并补采（与每日21:00定时同逻辑，POST）", path:"/api/f10/scan",
+      {group:"财务 F10", name:"F10·手动增量扫描", desc:"全市场扫披露差异并补采（与每日21:00定时同逻辑，POST）", path:"/api/f10/scan",
        method:"POST", params:[]},
-      {name:"F10·全市场重采", desc:"后台强制全量重采 5 表（POST，约2小时，慎点）", path:"/api/f10/collect-all",
+      {group:"财务 F10", name:"F10·全市场重采", desc:"后台强制全量重采 5 表（POST，约2小时，慎点）", path:"/api/f10/collect-all",
        method:"POST", params:[]},
-      {name:"F10·采集进度", desc:"调度状态/计数/库内覆盖（每日21:00自动）", path:"/api/f10/progress", params:[]},
-      {name:"F10·查询 cw_f10", desc:"单股整期（zyzb/zcfzb/lyb/xjllb/gbjg，报告期降序）", path:"/api/f10/zyzb/600519",
-       buildPath:(p)=>"/api/f10/"+p["__table"]+"/"+encodeURIComponent(p["__symbol"]),
+      {group:"财务 F10", name:"F10·采集进度", desc:"调度状态/计数/库内覆盖（每日21:00自动）", path:"/api/f10/progress", params:[]},
+      {group:"财务 F10", name:"F10·单股整期查询", desc:"单股单表全部报告期（报告期降序）", path:"/api/f10/zyzb/600519",
+       buildPath:(p)=>"/api/f10/"+p["__table"]+"/"+encodeURIComponent(p["__symbol"])+(p["limit"]?("?limit="+p["limit"]):""),
        params:[{key:"__table",label:"表",type:"select",val:"zyzb",opts:["zyzb","zcfzb","lyb","xjllb","gbjg"]},
-               {key:"__symbol",label:"代码",val:"600519.SH"}]},
-      {name:"F10·横截面查询", desc:"全市场某报告期（走 idx_rd 二级索引）", path:"/api/f10/zyzb",
-       buildPath:(p)=>"/api/f10/"+p["__table"]+"?date="+encodeURIComponent(p["date"]),
+               {key:"__symbol",label:"代码",val:"600519.SH"},
+               {key:"limit",label:"limit(可选)",type:"number",val:""}]},
+      {group:"财务 F10", name:"F10·横截面查询", desc:"全市场某报告期（走 idx_rd 二级索引）", path:"/api/f10/zyzb",
+       buildPath:(p)=>"/api/f10/"+p["__table"]+"?date="+encodeURIComponent(p["date"])+(p["limit"]?("&limit="+p["limit"]):""),
        params:[{key:"__table",label:"表",type:"select",val:"zyzb",opts:["zyzb","zcfzb","lyb","xjllb","gbjg"]},
-               {key:"date",label:"报告期",type:"date",val:"2026-09-30"}]},
-      {name:"F10·解析诊断 debug-parse", desc:"TQLEX 拉取→解析→字段映射中间态（不落库）", path:"/api/f10/debug-parse/600519.SH",
+               {key:"date",label:"报告期",type:"date",val:"2026-09-30"},
+               {key:"limit",label:"limit(可选)",type:"number",val:""}]},
+      {group:"财务 F10", name:"F10·解析诊断 debug-parse", desc:"TQLEX 拉取→解析→字段映射中间态（不落库）", path:"/api/f10/debug-parse/600519.SH",
        buildPath:(p)=>"/api/f10/debug-parse/"+encodeURIComponent(p["__symbol"]),
        params:[{key:"__symbol",label:"代码",val:"600519.SH",w:200}]},
-      {name:"tickflow·交易所表", desc:"兼容路由 /v1/exchanges（TSP tickflow SDK）", path:"/v1/exchanges", params:[]},
-      {name:"tickflow·个股维表", desc:"兼容路由，SDK get_instruments 同款（symbol=600000.SH 形态）", path:"/v1/exchanges/SH/instruments",
+      // —— 板块与配置 ——
+      {group:"板块与配置", name:"板块成分 blocks", desc:"block 文件 + tdxzs 回填指数代码", path:"/api/blocks",
+       params:[{key:"file",label:"板块文件",type:"select",val:"block_gn.dat",opts:["block_gn.dat","block_zs.dat","block_fg.dat","block_hy.dat","block.dat"]}]},
+      {group:"板块与配置", name:"zhb 配置解析", desc:"tdxzs/tdxbk/tdxhy/spblock/stat/stat2/xgsg/bjmore", path:"/api/zhb",
+       params:[{key:"part",label:"配置项",type:"select",val:"tdxzs",opts:["tdxzs","tdxbk","tdxhy","spblock","stat","stat2","xgsg","bjmore"]}]},
+      {group:"板块与配置", name:"zhb 原始文件 zhb_raw", desc:"按文件名返回 zhb.zip 内原始内容", path:"/api/zhb_raw",
+       params:[{key:"file",label:"文件名",val:"tdxzs.cfg",w:200}]},
+      // —— 扩展行情 ——
+      {group:"扩展行情", name:"市场表 ex/markets", desc:"期货/港股/外盘市场列表（7727）", path:"/api/ex/markets", params:[]},
+      {group:"扩展行情", name:"品种列表 ex/instruments", desc:"按市场拉品种代码表", path:"/api/ex/instruments",
+       params:[{key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"start",label:"起始(可选)",type:"number",val:""},
+               {key:"count",label:"数量(可选)",type:"number",val:"100"}]},
+      {group:"扩展行情", name:"五档 ex/quote", desc:"单品种五档（原始报价单位）", path:"/api/ex/quote",
+       params:[{key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"code",label:"代码",val:"IF2609"}]},
+      {group:"扩展行情", name:"K线 ex/bars", desc:"category: 0日 1月 2周 3时 4分 5分5 6分15 7分30 8分60", path:"/api/ex/bars",
+       params:[{key:"category",label:"周期",type:"number",val:"0"},
+               {key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"code",label:"代码",val:"IF2609"},
+               {key:"start",label:"起始(可选)",type:"number",val:""},
+               {key:"count",label:"数量",type:"number",val:"50"}]},
+      {group:"扩展行情", name:"分时 ex/minute", desc:"当日分时", path:"/api/ex/minute",
+       params:[{key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"code",label:"代码",val:"IF2609"}]},
+      {group:"扩展行情", name:"分笔 ex/trade", desc:"当日分笔成交", path:"/api/ex/trade",
+       params:[{key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"code",label:"代码",val:"IF2609"}]},
+      // —— tickflow 兼容 ——
+      {group:"tickflow 兼容", name:"交易所表 /v1/exchanges", desc:"TSP tickflow SDK 兼容路由", path:"/v1/exchanges", params:[]},
+      {group:"tickflow 兼容", name:"个股维表 instruments", desc:"SDK get_instruments 同款（含 ext 股本/上市日/涨跌停）", path:"/v1/exchanges/SH/instruments",
        buildPath:(p)=>"/v1/exchanges/"+p["__exchange"]+"/instruments"+(p["type"]?"?type="+p["type"]:""),
        params:[{key:"__exchange",label:"交易所",type:"select",val:"SH",opts:["SH","SZ","BJ"]},
                {key:"type",label:"类型(可选)",type:"select",val:"stock",opts:["stock","etf","index"]}]},
+      // —— 调试 ——
+      {group:"调试", name:"连接池状态 debug/pool", desc:"各连接服务器地址（负载均衡验证）", path:"/api/debug/pool", params:[]},
+      {group:"调试", name:"连接池预热 pool_warmup", desc:"并行建连全部池连接", path:"/api/debug/pool_warmup", params:[]},
+      {group:"调试", name:"历史分笔 debug/histtrade", desc:"单股历史分笔（原始协议）", path:"/api/debug/histtrade",
+       params:[{key:"code",label:"代码(纯数字)",val:"600519"},
+               {key:"date",label:"日期",type:"date",val:""}]},
+      {group:"调试", name:"1m 原始K debug/kline1m", desc:"协议 1 分钟 K 原始数据", path:"/api/debug/kline1m",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"count",label:"数量(可选)",type:"number",val:""}]},
+      {group:"调试", name:"编码探测 debug/codepage", desc:"代码表原文编码诊断", path:"/api/debug/codepage",
+       params:[{key:"exchange",label:"市场(0=SZ,1=SH)",type:"number",val:"1"},
+               {key:"start",label:"起始",type:"number",val:"600000"}]},
+      {group:"调试", name:"健康检查 healthz", desc:"存活探针", path:"/healthz", params:[]},
     ];
 
     const el = id => document.getElementById(id);
-    document.getElementById("cards").innerHTML = EP.map((e,i) => `
-      <div class="card">
-        <h2>${e.name} <code style="font-size:11px;color:#94a3b8">${e.path}</code></h2>
-        <p class="desc">${e.desc}</p>
-        <div class="row" id="row${i}">
-          ${e.params.map(p => `<div class="field"><label>${p.label}</label>
-            ${p.type==="select"
-              ? `<select id="p${i}_${p.key}">${p.opts.map(o=>`<option ${o===p.val?"selected":""}>${o}</option>`).join("")}</select>`
-              : `<input id="p${i}_${p.key}" type="${p.type||"text"}" value="${p.val||""}" style="min-width:${p.w||140}px">`}
+    // 按分组渲染 + 顶部导航
+    const groups = [];
+    EP.forEach(e => { if (!groups.includes(e.group)) groups.push(e.group); });
+    el("nav").innerHTML = groups.map((g,i)=>`<a href="#g${i}">${g}</a>`).join("");
+    el("sections").innerHTML = groups.map((g,gi) => `
+      <section id="g${gi}">
+        <h2>${g} <span style="font-size:11.5px;color:#94a3b8;font-weight:400">(${EP.filter(e=>e.group===g).length} 个端点)</span></h2>
+        <div class="grid">
+        ${EP.map((e,i)=>({e,i})).filter(x=>x.e.group===g).map(({e,i}) => `
+          <div class="card">
+            <h3>${e.name} <code>${e.path}</code></h3>
+            <p class="desc">${e.desc}</p>
+            <div class="row" id="row${i}">
+              ${e.params.map(p => `<div class="field"><label>${p.label}</label>
+                ${p.type==="select"
+                  ? `<select id="p${i}_${p.key}">${p.opts.map(o=>`<option ${o===p.val?"selected":""}>${o}</option>`).join("")}</select>`
+                  : `<input id="p${i}_${p.key}" type="${p.type||"text"}" value="${p.val||""}" style="min-width:${p.w||130}px">`}
+              </div>`).join("")}
+              <button onclick="test(${i},this)">⚡ 测试</button>
+            </div>
+            <div class="meta" id="meta${i}" hidden></div>
+            <pre id="out${i}" hidden></pre>
           </div>`).join("")}
-          <button onclick="test(${i},this)">⚡ 测试</button>
         </div>
-        <div class="meta" id="meta${i}" hidden></div>
-        <pre id="out${i}" hidden></pre>
-      </div>`).join("");
+      </section>`).join("");
 
     async function test(i, btn) {
       const e = EP[i];
