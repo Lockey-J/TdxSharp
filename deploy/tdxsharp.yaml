@@ -29,15 +29,12 @@ datasets:
     rpm: 200
     timeout: 60.0
     response_path: data
+    # TSP 除权契约 4 字段: code/day/ratio/status(event|no_events)
     field_map:
-      symbol: symbol
-      trade_date: trade_date
-      ex_factor: ex_factor
-      dividend: dividend
-      bonus: bonus
-      allot: allot
-      allot_price: allot_price
-      prev_close: prev_close
+      code: symbol
+      day: trade_date
+      ratio: ex_factor
+      status: event_status
     symbols_param: symbol
     start_param: start_time
     end_param: end_time

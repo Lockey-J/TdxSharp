@@ -2356,7 +2356,12 @@ public class MarketDataService : IDisposable
             .ToList();
         if (events.Count == 0)
         {
-            return new List<object>();
+            // TSP 契约: 无除权事件时输出 no_events 占位行
+            // (TSP normalizer 对 day/ratio 为 null 的行会自动丢弃, 不影响落库)
+            return new List<object>
+            {
+                new { code = symbol, day = (string?)null, ratio = (double?)null, status = "no_events" },
+            };
         }
 
         // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用，~10.6 年）
@@ -2417,18 +2422,19 @@ public class MarketDataService : IDisposable
                     continue;
                 }
             }
+            // TSP 除权契约 4 字段: code/day/ratio/status(事件行)
             list.Add(new
             {
-                symbol,
-                trade_date = exd.ToString("yyyy-MM-dd"),
-                ex_factor = factor,
-                // 明细列每股口径（GBBQ 为每 10 股口径 → ÷10）
-                dividend = Math.Round(x.Fenhong / 10.0, 6),
-                bonus = Math.Round(x.Songzhuangu / 10.0, 6),
-                allot = Math.Round(x.Peigu / 10.0, 6),
-                allot_price = x.Peigujia > 0 ? (double?)x.Peigujia : null,
-                prev_close = p,
+                code = symbol,
+                day = exd.ToString("yyyy-MM-dd"),
+                ratio = factor,
+                status = "event",
             });
+        }
+        if (list.Count == 0)
+        {
+            // 全部事件被日K窗口/自检剔除 → no_events 占位
+            list.Add(new { code = symbol, day = (string?)null, ratio = (double?)null, status = "no_events" });
         }
         return list;
     }

@@ -123,7 +123,7 @@ app.MapGet("/", () => Results.Text("""
       {group:"行情数据", name:"分时图 history_minute", desc:"价格快照序列（非 OHLC）；日期为空取当日", path:"/api/history_minute",
        params:[{key:"symbols",label:"代码",val:"600519.SH"},
                {key:"date",label:"日期(可选)",type:"date",val:""}]},
-      {group:"行情数据", name:"复权因子 adj_factor", desc:"纯乘法因子（送转精确；分红建议前复权价）", path:"/api/adj_factor",
+      {group:"行情数据", name:"复权因子 adj_factor", desc:"TSP 契约 4 字段: code/day/ratio/status(event|no_events)", path:"/api/adj_factor",
        params:[{key:"symbol",label:"代码",val:"600519.SH"}]},
       {group:"行情数据", name:"前复权日线 kline_qfq", desc:"仿射复权，对齐通达信桌面端", path:"/api/kline_qfq",
        params:[{key:"symbol",label:"代码",val:"600519.SH"},
