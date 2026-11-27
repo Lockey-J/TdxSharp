@@ -158,6 +158,14 @@ app.MapGet("/", () => Results.Text("""
        buildPath:(p)=>"/api/f10/"+p["__table"]+"?date="+encodeURIComponent(p["date"]),
        params:[{key:"__table",label:"表",type:"select",val:"zyzb",opts:["zyzb","zcfzb","lyb","xjllb","gbjg"]},
                {key:"date",label:"报告期",type:"date",val:"2026-09-30"}]},
+      {name:"F10·解析诊断 debug-parse", desc:"TQLEX 拉取→解析→字段映射中间态（不落库）", path:"/api/f10/debug-parse/600519.SH",
+       buildPath:(p)=>"/api/f10/debug-parse/"+encodeURIComponent(p["__symbol"]),
+       params:[{key:"__symbol",label:"代码",val:"600519.SH",w:200}]},
+      {name:"tickflow·交易所表", desc:"兼容路由 /v1/exchanges（TSP tickflow SDK）", path:"/v1/exchanges", params:[]},
+      {name:"tickflow·个股维表", desc:"兼容路由，SDK get_instruments 同款（symbol=600000.SH 形态）", path:"/v1/exchanges/SH/instruments",
+       buildPath:(p)=>"/v1/exchanges/"+p["__exchange"]+"/instruments"+(p["type"]?"?type="+p["type"]:""),
+       params:[{key:"__exchange",label:"交易所",type:"select",val:"SH",opts:["SH","SZ","BJ"]},
+               {key:"type",label:"类型(可选)",type:"select",val:"stock",opts:["stock","etf","index"]}]},
     ];
 
     const el = id => document.getElementById(id);
