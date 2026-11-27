@@ -2305,19 +2305,26 @@ public class MarketDataService : IDisposable
     // ---------- adj_factor（可选能力）----------
 
     /// <summary>
-    /// 除权因子：交易所公式推导单事件比值（非累积，累积链由 TSP pipeline 构建）
-    /// + 事件明细列（dividend/bonus/allot/allot_price/prev_close，每股口径）。
+    /// 除权因子：交易所公式推导单事件比值（非累积，累积链由 TSP pipeline 构建）。
     /// 数据链对齐 TdxQuant: GBBQ 事件接口(10 股口径) → 一次 count 模式日K取齐
     /// 窗口内收盘价 → 交易所公式推导 → 涨跌停自检剔除异常因子。
     /// </summary>
-    public async Task<List<object>> GetAdjFactorsAsync(string symbolsParam, CancellationToken ct)
+    // ---------- adj_factor（cn.equity.ex-factor.events.v1 契约）----------
+    //
+    // 每次请求完整返回所给区间内的事件; 每行 symbol / 北京时间 trade_date(YYYY-MM-DD) /
+    // 正数 ex_factor(单次除权前价÷除权后价)。供应商能确认整区间无事件时返回一行
+    // no_events(date/ratio 留空); 漏回标的或空数组都视为缺少来源证据 —— 故每只请求
+    // 标的必有响应行。
+
+    public async Task<List<object>> GetAdjFactorsAsync(string symbolsParam, DateTime? start,
+        DateTime? end, CancellationToken ct)
     {
         var symbols = symbolsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var tasks = symbols.Select(async (sym, idx) =>
         {
             try
             {
-                return (Idx: idx, Rows: await GetAdjFactorsOneAsync(sym, ct), Err: (string?)null);
+                return (Idx: idx, Rows: await GetAdjFactorsOneAsync(sym, start, end, ct), Err: (string?)null);
             }
             catch (Exception e)
             {
@@ -2345,22 +2352,25 @@ public class MarketDataService : IDisposable
         return 0.10;
     }
 
-    private async Task<List<object>> GetAdjFactorsOneAsync(string symbol, CancellationToken ct)
+    private async Task<List<object>> GetAdjFactorsOneAsync(string symbol, DateTime? start,
+        DateTime? end, CancellationToken ct)
     {
         var (code, _) = ParseSymbol(symbol);
         var gbbq = await SendAsync(c => c.GetGbbqAsync(code, ct), ct);
         var events = gbbq.List
             .Where(g => g.IsXRXD())
             .Select(g => g.XrxD())
+            .Where(x => !start.HasValue || x.Time.Date >= start.Value.Date)
+            .Where(x => !end.HasValue || x.Time.Date <= end.Value.Date)
             .OrderBy(x => x.Time)
             .ToList();
         if (events.Count == 0)
         {
-            // TSP 契约: 无除权事件时输出 no_events 占位行
-            // (TSP normalizer 对 day/ratio 为 null 的行会自动丢弃, 不影响落库)
+            // 契约: 供应商能确认整区间无事件时, 可返回一行 no_events(date/ratio 留空)
+            // (TSP normalizer 对 trade_date/ex_factor 为 null 的行会自动丢弃, 不影响落库)
             return new List<object>
             {
-                new { code = symbol, day = (string?)null, ratio = (double?)null, status = "no_events" },
+                new { symbol, trade_date = (string?)null, ex_factor = (double?)null, event_status = "no_events" },
             };
         }
 
@@ -2422,19 +2432,19 @@ public class MarketDataService : IDisposable
                     continue;
                 }
             }
-            // TSP 除权契约 4 字段: code/day/ratio/status(事件行)
+            // 契约行: symbol / trade_date(北京时间 YYYY-MM-DD) / ex_factor / event_status
             list.Add(new
             {
-                code = symbol,
-                day = exd.ToString("yyyy-MM-dd"),
-                ratio = factor,
-                status = "event",
+                symbol,
+                trade_date = exd.ToString("yyyy-MM-dd"),
+                ex_factor = factor,
+                event_status = "event",
             });
         }
         if (list.Count == 0)
         {
-            // 全部事件被日K窗口/自检剔除 → no_events 占位
-            list.Add(new { code = symbol, day = (string?)null, ratio = (double?)null, status = "no_events" });
+            // 全部事件被日K窗口/自检剔除 → no_events 占位(避免空数组被记为缺少来源证据)
+            list.Add(new { symbol, trade_date = (string?)null, ex_factor = (double?)null, event_status = "no_events" });
         }
         return list;
     }

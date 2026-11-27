@@ -123,8 +123,10 @@ app.MapGet("/", () => Results.Text("""
       {group:"行情数据", name:"分时图 history_minute", desc:"价格快照序列（非 OHLC）；日期为空取当日", path:"/api/history_minute",
        params:[{key:"symbols",label:"代码",val:"600519.SH"},
                {key:"date",label:"日期(可选)",type:"date",val:""}]},
-      {group:"行情数据", name:"复权因子 adj_factor", desc:"TSP 契约 4 字段: code/day/ratio/status(event|no_events)", path:"/api/adj_factor",
-       params:[{key:"symbol",label:"代码",val:"600519.SH"}]},
+      {group:"行情数据", name:"复权因子 adj_factor", desc:"cn.equity.ex-factor.events.v1: symbol/trade_date/ex_factor/event_status(event|no_events), 支持区间", path:"/api/adj_factor",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"start_time",label:"开始(可选)",type:"date",val:""},
+               {key:"end_time",label:"结束(可选)",type:"date",val:""}]},
       {group:"行情数据", name:"前复权日线 kline_qfq", desc:"仿射复权，对齐通达信桌面端", path:"/api/kline_qfq",
        params:[{key:"symbol",label:"代码",val:"600519.SH"},
                {key:"start_time",label:"开始日期",type:"date",val:"2026-01-01"},
@@ -831,21 +833,35 @@ app.MapGet("/api/ex/trade", async (byte market, string code, MarketDataService s
     }
 });
 
-// adj_factor: 纯乘法复权因子（送转精确；含分红建议改用前复权价）
-app.MapGet("/api/adj_factor", async (string symbol, MarketDataService svc, CancellationToken ct) =>
+// adj_factor: cn.equity.ex-factor.events.v1 契约（symbol/trade_date/ex_factor/event_status；
+// 支持 start_time/end_time 区间过滤；过载时 429 + retry_after）
+var AdjFactorGate = new SemaphoreSlim(80, 80); // 并发上限 80, 超出即 429
+app.MapGet("/api/adj_factor", async (string symbol, DateTime? start_time, DateTime? end_time,
+    MarketDataService svc, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(symbol))
     {
         return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
     }
+    // 轻量过载保护: 并发超限返回 429, 契约要求"通过错误中的 retry_after 传递有效等待时间"
+    if (!await AdjFactorGate.WaitAsync(0, ct))
+    {
+        return Results.Json(
+            new { ok = false, error = "过载限流, 请按 retry_after 等待后重试", retry_after = 1 },
+            statusCode: 429);
+    }
     try
     {
-        var data = await svc.GetAdjFactorsAsync(symbol, ct);
+        var data = await svc.GetAdjFactorsAsync(symbol, start_time, end_time, ct);
         return Results.Ok(Wrap(data));
     }
     catch (Exception e)
     {
         return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+    finally
+    {
+        AdjFactorGate.Release();
     }
 });
 
