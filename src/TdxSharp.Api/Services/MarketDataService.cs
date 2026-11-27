@@ -1800,7 +1800,8 @@ public class MarketDataService : IDisposable
 
     /// <summary>
     /// 财务数据（按 TSP 五张表契约输出：metrics/income/balance_sheet/cash_flow/shares）。
-    /// 通达信协议仅提供最新一期指标快照（无历史报告期序列，revenue_yoy 等同比字段为 null）。
+    /// F10 库全期序列优先: 库有该股数据时输出**全部历史报告期**(每股多行, TSP 历史累积),
+    /// 衍生指标逐期跨表组合计算; 库无该股时回退通达信协议快照(仅最新一期)。
     /// </summary>
     public async Task<List<object>> GetFinancialAsync(string[] symbols, string table,
         CancellationToken ct)
@@ -1808,12 +1809,183 @@ public class MarketDataService : IDisposable
         var results = await SendParallelAsync(symbols, async (conn, sym, token) =>
         {
             var (code, _) = ParseSymbol(sym);
+            var rows = await BuildDbPeriodRowsAsync(sym, code, table, token);
+            if (rows.Count > 0)
+            {
+                return rows; // List<object> → SendParallelAsync AddRange 展开为多行
+            }
             var fi = await conn.GetFinanceInfoAsync(code, token);
             var row = FormatFinancialRow(sym, fi, table);
             await EnrichFinancialRowAsync(row, code, table, token);
-            return new object[] { row };
+            return new List<object> { row };
         }, ct);
         return results;
+    }
+
+    private static double? PctDiv(double? a, double? b) =>
+        a.HasValue && b is > 0 ? Math.Round(a.Value / b.Value * 100, 4) : null;
+
+    /// <summary>
+    /// F10 库全期序列 → TSP canonical 行（每股多行, 按报告期升序）。
+    /// 各表驱动序列: metrics/income/balance_sheet/cash_flow/shares,
+    /// 同报告期跨表组合计算衍生指标(负债率/净利率/周转率等)。
+    /// 库无该股返回空列表(调用方回退协议快照)。
+    /// </summary>
+    private async Task<List<object>> BuildDbPeriodRowsAsync(string sym, string code,
+        string table, CancellationToken ct)
+    {
+        if (_f10Reader == null)
+        {
+            return new List<object>();
+        }
+        var zy = await _f10Reader.GetAllPeriodsAsync(code, "zyzb", ct);
+        var ly = await _f10Reader.GetAllPeriodsAsync(code, "lyb", ct);
+        var zc = await _f10Reader.GetAllPeriodsAsync(code, "zcfzb", ct);
+        var xj = await _f10Reader.GetAllPeriodsAsync(code, "xjllb", ct);
+        var gb = await _f10Reader.GetAllPeriodsAsync(code, "gbjg", ct);
+
+        var driver = table switch
+        {
+            "income" => ly,
+            "balance_sheet" => zc,
+            "cash_flow" => xj,
+            "shares" => gb,
+            _ => zy,
+        };
+        if (driver == null || driver.Count == 0)
+        {
+            return new List<object>();
+        }
+        static Dictionary<string, Dictionary<string, double?>> Index(List<F10PeriodRow>? rows) =>
+            rows == null
+                ? new Dictionary<string, Dictionary<string, double?>>()
+                : rows.ToDictionary(r => r.ReportDate.ToString("yyyy-MM-dd"), r => r.Row);
+        var zyI = Index(zy);
+        var lyI = Index(ly);
+        var zcI = Index(zc);
+        var xjI = Index(xj);
+
+        var rows = new List<object>();
+        for (int i = 0; i < driver.Count; i++)
+        {
+            var d = driver[i].ReportDate.ToString("yyyy-MM-dd");
+            var zy_ = zyI.GetValueOrDefault(d);
+            var ly_ = lyI.GetValueOrDefault(d);
+            var zc_ = zcI.GetValueOrDefault(d);
+            var xj_ = xjI.GetValueOrDefault(d);
+            var gb_ = driver[i].Row;
+
+            var row = new Dictionary<string, object?>
+            {
+                ["symbol"] = sym,
+                ["period_end"] = d,
+                ["announce_date"] = d, // 库无独立披露日, 用报告期(TSP 容忍缺省)
+                ["table"] = table,
+            };
+            switch (table)
+            {
+                case "metrics":
+                    SetDbFirst(row, "eps_basic", D(zy_, "zyzb_mgsy"));
+                    SetDbFirst(row, "eps_diluted", D(zy_, "zyzb_tbmgsy"));
+                    SetDbFirst(row, "bps", D(zy_, "zyzb_mgjzc"));
+                    SetDbFirst(row, "ocfps", D(zy_, "zyzb_mgxjll"));
+                    SetDbFirst(row, "roe", D(zy_, "zyzb_pjjzcsyl"));
+                    SetDbFirst(row, "roe_diluted", D(zy_, "zyzb_jzzsyl"));
+                    SetDbFirst(row, "gross_margin", D(zy_, "zyzb_xsmll"));
+                    SetDbFirst(row, "revenue_yoy", D(zy_, "zyzb_yysrtb"));
+                    SetDbFirst(row, "net_income_yoy", D(zy_, "zyzb_jlrtbzzl"));
+                    SetDbFirst(row, "revenue", D(ly_, "lyb_yyyzsr"));
+                    SetDbFirst(row, "net_income", D(ly_, "lyb_wjlr"));
+                    SetDbFirst(row, "total_assets", D(zc_, "zcfzb_zczj"));
+                    SetDbFirst(row, "total_equity", D(zc_, "zcfzb_syzqyhgdqyhj"));
+                    var ld = D(zc_, "zcfzb_ldfzhj");
+                    var fld = D(zc_, "zcfzb_fldfzhj");
+                    if (ld.HasValue && fld.HasValue)
+                    {
+                        SetDbFirst(row, "debt_to_asset_ratio",
+                            PctDiv(ld.Value + fld.Value, D(zc_, "zcfzb_zczj")));
+                    }
+                    SetDbFirst(row, "roa", PctDiv(D(ly_, "lyb_wjlr"), D(zc_, "zcfzb_zczj")));
+                    SetDbFirst(row, "net_margin", PctDiv(D(ly_, "lyb_wjlr"), D(ly_, "lyb_yyyzsr")));
+                    SetDbFirst(row, "operating_cash_to_revenue",
+                        PctDiv(D(xj_, "xjllb_jyhdcsdxjllje"), D(ly_, "lyb_yyyzsr")));
+                    // 存货周转率 = 营业成本 / 平均存货(上一报告期, 期初无则单期)
+                    var inv = D(zc_, "zcfzb_chje");
+                    var invPrev = i > 0 ? D(zcI.GetValueOrDefault(
+                        driver[i - 1].ReportDate.ToString("yyyy-MM-dd")), "zcfzb_chje") : null;
+                    var cost = D(ly_, "lyb_qzyycb");
+                    if (cost is > 0 && inv is > 0)
+                    {
+                        var avg = invPrev is > 0 ? (inv.Value + invPrev.Value) / 2 : inv.Value;
+                        SetDbFirst(row, "inventory_turnover", Math.Round(cost.Value / avg, 4));
+                    }
+                    break;
+                case "income":
+                    SetDbFirst(row, "revenue", D(ly_, "lyb_yyyzsr"));
+                    SetDbFirst(row, "operating_cost", D(ly_, "lyb_qzyycb"));
+                    SetDbFirst(row, "operating_profit", D(ly_, "lyb_syylr"));
+                    SetDbFirst(row, "selling_expense", D(ly_, "lyb_xsfy"));
+                    SetDbFirst(row, "admin_expense", D(ly_, "lyb_glfy"));
+                    SetDbFirst(row, "rd_expense", D(ly_, "lyb_yffy"));
+                    SetDbFirst(row, "financial_expense", D(ly_, "lyb_cwfy"));
+                    SetDbFirst(row, "non_operating_income", D(ly_, "lyb_jyywsr"));
+                    SetDbFirst(row, "non_operating_expense", D(ly_, "lyb_jyywzc"));
+                    SetDbFirst(row, "total_profit", D(ly_, "lyb_slrze"));
+                    SetDbFirst(row, "income_tax", D(ly_, "lyb_jsds"));
+                    SetDbFirst(row, "net_income", D(ly_, "lyb_wjlr"));
+                    SetDbFirst(row, "net_income_attributable", D(ly_, "lyb_gsymgsgddjlr"));
+                    SetDbFirst(row, "net_income_deducted", D(zy_, "zyzb_kfjlr"));
+                    SetDbFirst(row, "basic_eps", D(zy_, "zyzb_mgsy"));
+                    SetDbFirst(row, "diluted_eps", D(zy_, "zyzb_tbmgsy"));
+                    break;
+                case "balance_sheet":
+                    SetDbFirst(row, "total_assets", D(zc_, "zcfzb_zczj"));
+                    SetDbFirst(row, "total_current_assets", D(zc_, "zcfzb_ldzchj"));
+                    SetDbFirst(row, "total_non_current_assets", D(zc_, "zcfzb_fldzchj"));
+                    SetDbFirst(row, "cash_and_equivalents", D(zc_, "zcfzb_hbzj"));
+                    SetDbFirst(row, "accounts_receivable", D(zc_, "zcfzb_yszk"));
+                    SetDbFirst(row, "inventory", D(zc_, "zcfzb_chje"));
+                    SetDbFirst(row, "fixed_assets", D(zc_, "zcfzb_gdzcje"));
+                    SetDbFirst(row, "intangible_assets", D(zc_, "zcfzb_wxzc"));
+                    SetDbFirst(row, "goodwill", D(zc_, "zcfzb_sy"));
+                    SetDbFirst(row, "total_current_liabilities", D(zc_, "zcfzb_ldfzhj"));
+                    SetDbFirst(row, "total_non_current_liabilities", D(zc_, "zcfzb_fldfzhj"));
+                    var ld2 = D(zc_, "zcfzb_ldfzhj");
+                    var fld2 = D(zc_, "zcfzb_fldfzhj");
+                    if (ld2.HasValue && fld2.HasValue)
+                    {
+                        SetDbFirst(row, "total_liabilities", ld2.Value + fld2.Value);
+                    }
+                    SetDbFirst(row, "short_term_borrowing", D(zc_, "zcfzb_dqjk"));
+                    SetDbFirst(row, "long_term_borrowing", D(zc_, "zcfzb_cqjk"));
+                    SetDbFirst(row, "accounts_payable", D(zc_, "zcfzb_yfzk_2"));
+                    SetDbFirst(row, "total_equity", D(zc_, "zcfzb_syzqyhgdqyhj"));
+                    SetDbFirst(row, "equity_attributable", D(zc_, "zcfzb_gsymgssyzqyhj"));
+                    SetDbFirst(row, "retained_earnings", D(zc_, "zcfzb_wfplr"));
+                    SetDbFirst(row, "minority_interest", D(zc_, "zcfzb_ssgdqy"));
+                    break;
+                case "cash_flow":
+                    SetDbFirst(row, "net_operating_cash_flow", D(xj_, "xjllb_jyhdcsdxjllje"));
+                    SetDbFirst(row, "net_investing_cash_flow", D(xj_, "xjllb_tzhdcsdxjllje"));
+                    SetDbFirst(row, "net_financing_cash_flow", D(xj_, "xjllb_czhdcsdxjllje"));
+                    SetDbFirst(row, "capex", D(xj_, "xjllb_gjgdzcwxzchqtcqzczfdxj"));
+                    SetDbFirst(row, "net_cash_change", D(xj_, "xjllb_wxjjxjdjwjzje"));
+                    break;
+                case "shares":
+                    // gbjg 的 report_date 是股本变动日而非报告期, 规范化到上一个季末;
+                    // 原始变动日保留在 announce_date(换手率按公告日取股本更精确)
+                    var qd = DateOnly.TryParse(d, out var dd)
+                        ? FormatQuarterEnd((uint)(dd.Year * 10000 + dd.Month * 100 + dd.Day))
+                        : d;
+                    row["period_end"] = qd;
+                    row["announce_date"] = d;
+                    SetDbFirst(row, "total_shares", D(gb_, "gbjg_zgb"));
+                    SetDbFirst(row, "float_shares", D(gb_, "gbjg_ltag"));
+                    break;
+            }
+            rows.Add(row);
+        }
+        return rows;
     }
 
     // ---------- financial F10 库补齐 (2026-11-27) ----------
@@ -2015,12 +2187,29 @@ public class MarketDataService : IDisposable
         anon.GetType().GetProperties()
             .ToDictionary(p => p.Name, p => (object?)p.GetValue(anon));
 
+    /// <summary>yyyyMMdd → 上一个已结束季末(1-3月→上年1231, 4-6月→0331, 7-9月→0630, 10-12月→0930)。
+    /// 更新日所在季度对应的"最近已披露报告期"。</summary>
+    private static string FormatQuarterEnd(uint ymdRaw)
+    {
+        var ymd = (int)ymdRaw;
+        var y = ymd / 10000;
+        var m = ymd / 100 % 100;
+        return m switch
+        {
+            <= 3 => $"{y - 1:D4}-12-31",
+            <= 6 => $"{y:D4}-03-31",
+            <= 9 => $"{y:D4}-06-30",
+            _ => $"{y:D4}-09-30",
+        };
+    }
+
     private static Dictionary<string, object?> FormatFinancialRow(string symbol, FinanceInfo fi, string table)
     {
         // 通达信协议仅提供 UpdatedDate（最新财报的更新日期），无独立报告期/披露日。
-        // TSP 契约必需 period_end（报告期，报告期合并键），用 UpdatedDate 近似填充。
+        // TSP 契约必需 period_end（报告期，报告期合并键）——**规范化到最近季末**，
+        // 否则每股更新日不同会产生 2026-10-28 这类"日频假报告期"污染 TSP 合并键。
         var periodEnd = fi.UpdatedDate > 0
-            ? $"{fi.UpdatedDate / 10000:D4}-{fi.UpdatedDate / 100 % 100:D2}-{fi.UpdatedDate % 100:D2}"
+            ? FormatQuarterEnd(fi.UpdatedDate)
             : null;
         var ipoDate = fi.IpoDate > 0
             ? $"{fi.IpoDate / 10000:D4}-{fi.IpoDate / 100 % 100:D2}-{fi.IpoDate % 100:D2}"

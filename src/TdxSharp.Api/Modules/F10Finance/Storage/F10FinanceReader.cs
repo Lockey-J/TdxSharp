@@ -14,6 +14,19 @@ public interface IF10FinanceReader
     /// symbol 为裸 6 位代码；未采集/库不可用返回 null。列名 = 库内 snake_case。
     /// </summary>
     Task<F10FinRows?> GetLatestAsync(string symbol, string table, CancellationToken ct);
+
+    /// <summary>
+    /// 取某股某表**全部历史报告期**（升序）。库无数据/不可用返回 null。
+    /// 供 financial 端点输出全期序列(TSP 历史各期累积)。
+    /// </summary>
+    Task<List<F10PeriodRow>?> GetAllPeriodsAsync(string symbol, string table, CancellationToken ct);
+}
+
+/// <summary>单个报告期整行（列名 → 值，snake_case）。</summary>
+public sealed class F10PeriodRow
+{
+    public DateOnly ReportDate { get; set; }
+    public Dictionary<string, double?> Row { get; set; } = new();
 }
 
 public sealed class F10FinRows
@@ -102,6 +115,35 @@ public sealed class F10FinanceReader : IF10FinanceReader
         }
     }
 
+    public async Task<List<F10PeriodRow>?> GetAllPeriodsAsync(string symbol, string table, CancellationToken ct)
+    {
+        if (!TableMap.TryGetValue(table, out var cw))
+        {
+            return null;
+        }
+        try
+        {
+            await using var conn = new MySqlConnector.MySqlConnection(_connStr);
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT * FROM {cw} WHERE symbol=@s ORDER BY report_date ASC";
+            cmd.Parameters.AddWithValue("@s", symbol);
+            await using var rd = await cmd.ExecuteReaderAsync(ct);
+            var rows = new List<F10PeriodRow>();
+            while (await rd.ReadAsync(ct))
+            {
+                var (date, dict) = ReadRow(rd);
+                rows.Add(new F10PeriodRow { ReportDate = date, Row = dict });
+            }
+            return rows.Count > 0 ? rows : null;
+        }
+        catch (Exception e)
+        {
+            _log.LogWarning("F10 全期读取 {Table}/{Symbol} 失败(忽略): {Msg}", table, symbol, e.Message);
+            return null;
+        }
+    }
+
     private static (DateOnly Date, Dictionary<string, double?> Dict) ReadRow(System.Data.Common.DbDataReader rd)
     {
         var dict = new Dictionary<string, double?>();
@@ -143,4 +185,7 @@ public sealed class NullF10FinanceReader : IF10FinanceReader
 {
     public Task<F10FinRows?> GetLatestAsync(string symbol, string table, CancellationToken ct)
         => Task.FromResult<F10FinRows?>(null);
+
+    public Task<List<F10PeriodRow>?> GetAllPeriodsAsync(string symbol, string table, CancellationToken ct)
+        => Task.FromResult<List<F10PeriodRow>?>(null);
 }
