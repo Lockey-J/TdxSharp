@@ -237,18 +237,20 @@ public class MarketDataService : IDisposable
     }
 
     /// <summary>构建单个维表行(字典形态, 便于 enrich 后填充 ext)。</summary>
+    /// tickSize/limitUp/limitDown 为 null 时按代码表 Decimal 与号段规则推导(DB 行则用库值)。
     private Dictionary<string, object?> BuildInstrumentRow(
         string symbol, string name, string code, string exchange, string assetType,
-        sbyte decimals, double? ipoYmd = null, double? totalShares = null, double? floatShares = null)
+        sbyte decimals, double? ipoYmd = null, double? totalShares = null, double? floatShares = null,
+        double? tickSize = null, double? limitUp = null, double? limitDown = null)
     {
         var ext = new Dictionary<string, object?>();
         if (assetType == "stock")
         {
             // tick_size 从代码表 Decimal 推导(2 → 0.01); 涨跌停为百分点数值(10 表示 10%)
-            ext["tick_size"] = decimals > 0 ? Math.Pow(10, -decimals) : 0.01;
-            var limit = ComputeLimit(code, name, exchange);
+            ext["tick_size"] = tickSize ?? (decimals > 0 ? Math.Pow(10, -decimals) : 0.01);
+            var limit = limitUp ?? ComputeLimit(code, name, exchange);
             ext["limit_up"] = limit;
-            ext["limit_down"] = limit;
+            ext["limit_down"] = limitDown ?? limit;
             ext["listing_date"] = FormatYmd(ipoYmd);
             ext["total_shares"] = totalShares;
             ext["float_shares"] = floatShares;
@@ -270,6 +272,10 @@ public class MarketDataService : IDisposable
         }
         return row;
     }
+
+    /// <summary>"yyyy-MM-dd" → yyyyMMdd 数值(备用转换)。</summary>
+    private static double? ParseYmdOrNull(string? ymd) =>
+        DateOnly.TryParse(ymd, out var d) ? d.Year * 10000 + d.Month * 100 + d.Day : null;
 
     /// <summary>yyyyMMdd 数值 → "yyyy-MM-dd"(非法/空返回 null)。</summary>
     private static string? FormatYmd(double? ymd)
@@ -294,6 +300,7 @@ public class MarketDataService : IDisposable
     /// </summary>
     public async Task StartInstrumentsEnrichLoopAsync(CancellationToken ct)
     {
+        _logger.LogInformation("股本 enrich 循环启动(90s 后首轮, 此后每日 06:40)");
         var lastRunDate = DateTime.MinValue;
         while (!ct.IsCancellationRequested)
         {
@@ -328,44 +335,61 @@ public class MarketDataService : IDisposable
 
     private async Task EnrichStockShareInfoAsync(CancellationToken ct)
     {
+        _logger.LogInformation("股本 enrich 开始");
         // 先确保基础维表已建(磁盘缓存命中则秒回)
         var rows = await GetInstrumentsAsync("stock", ct);
         var symbols = rows
-            .Select(r => (string)((Dictionary<string, object?>)r)["symbol"]!)
+            .Select(r => RowStr(r, "symbol"))
             .Where(s => !s.EndsWith(".BJ"))
             .ToList();
         if (symbols.Count == 0)
         {
+            _logger.LogWarning("股本 enrich 跳过: 维表为空");
             return;
         }
+        _logger.LogInformation("股本 enrich 开始拉取 {Count} 只 FinanceInfo", symbols.Count);
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        // 注意: action 返回集合会被 SendParallelAsync 展开为多项, 故用元组包装单结果
         var enriched = await SendParallelAsync(symbols.ToArray(), async (conn, sym, token) =>
         {
             var (code, _) = ParseSymbol(sym);
             var fi = await conn.GetFinanceInfoAsync(code, token);
-            return new object[] { sym, fi.IpoDate, fi.ZongGuBen, fi.LiuTongGuBen };
+            return (Sym: sym, Ipo: (double)fi.IpoDate,
+                Total: (double)fi.ZongGuBen, Float: (double)fi.LiuTongGuBen);
         }, ct);
+        _logger.LogInformation("股本 enrich 拉取完成: {Got}/{Total}, 耗时 {Sec:F0}s",
+            enriched.Count, symbols.Count, sw.Elapsed.TotalSeconds);
         var updated = 0;
         lock (_stockShareInfo)
         {
             foreach (var item in enriched)
             {
-                if (item is not object[] a || a.Length < 4) continue;
-                var sym = (string)a[0];
-                var ipo = Convert.ToDouble(a[1]);
-                var total = Convert.ToDouble(a[2]);
-                var floatShares = Convert.ToDouble(a[3]);
-                if (total is > 0)
+                if (item is not (string Sym, double Ipo, double Total, double Float)) continue;
+                if (Total is > 0)
                 {
-                    _stockShareInfo[sym] = (ipo is > 19000101 ? ipo : null, total, floatShares);
+                    _stockShareInfo[Sym] = (Ipo is > 19000101 ? Ipo : null, Total, Float);
                     updated++;
                 }
             }
         }
-        // 失效缓存 → 重建(带 ext 完整字段) → 写磁盘缓存, TSP 侧 tickflow 路由即可取到
-        _instrumentsStockCache = null;
-        _instrumentsStockCacheTime = DateTime.MinValue;
-        await GetInstrumentsAsync("stock", CancellationToken.None);
+        // 就地更新缓存行(不触发代码表重建, 避开 gate 竞争): rows 与内存缓存是同一 List 引用,
+        // 直接把股本/上市日期写进行内 ext, 再刷新缓存时间戳并重写磁盘缓存
+        foreach (var r in rows)
+        {
+            if (r is not Dictionary<string, object?> d ||
+                !d.TryGetValue("symbol", out var symObj) ||
+                !d.TryGetValue("ext", out var extObj) ||
+                extObj is not Dictionary<string, object?> ext ||
+                !_stockShareInfo.TryGetValue((string)symObj!, out var si))
+            {
+                continue;
+            }
+            ext["listing_date"] = FormatYmd(si.IpoYmd);
+            ext["total_shares"] = si.TotalShares;
+            ext["float_shares"] = si.FloatShares;
+        }
+        _instrumentsStockCacheTime = DateTime.UtcNow;
+        WriteInstrumentsDiskCache(rows);
         _logger.LogInformation(
             "股本 enrich 完成: {Updated}/{Total} 只, 耗时 {Sec:F0}s, 维表已重烘落盘",
             updated, symbols.Count, sw.Elapsed.TotalSeconds);
@@ -449,7 +473,6 @@ public class MarketDataService : IDisposable
         {
             _instrumentsStockCache = result;
             _instrumentsStockCacheTime = DateTime.UtcNow;
-            // 三市计数对账日志: TSP 维表曾出现 2826(实际 5584)的同步缺失,
             // 此日志用于快速判定缺口在 tdxsharp 还是 TSP 同步侧
             static string Ex(object? r) =>
                 r is Dictionary<string, object?> d && d.TryGetValue("exchange", out var e)
@@ -1811,6 +1834,15 @@ public class MarketDataService : IDisposable
         }
     }
 
+    /// <summary>DB 值优先：库有值直接覆盖协议快照（本地库为第一数据源, 协议仅兜底）。</summary>
+    private static void SetDbFirst(Dictionary<string, object?> row, string key, double? v)
+    {
+        if (v.HasValue)
+        {
+            row[key] = v.Value;
+        }
+    }
+
     private async Task EnrichFinancialRowAsync(Dictionary<string, object?> row, string code,
         string table, CancellationToken ct)
     {
@@ -1820,6 +1852,7 @@ public class MarketDataService : IDisposable
         }
         try
         {
+            // 本地库优先(DB-first): 库有值的字段直接覆盖协议快照; 协议值兜底库缺列。
             switch (table)
             {
                 case "metrics":
@@ -1827,42 +1860,90 @@ public class MarketDataService : IDisposable
                     var z = await _f10Reader.GetLatestAsync(code, "zyzb", ct);
                     if (z == null) return;
                     row["period_end"] = z.ReportDate.ToString("yyyy-MM-dd");
-                    // 契约百分比列口径: 百分点(zyzb 存储即 %值, 直接对齐)
-                    SetIfAbsent(row, "eps_diluted", D(z.Latest, "zyzb_tbmgsy"));        // 摊薄每股收益
-                    SetIfAbsent(row, "roe_diluted", D(z.Latest, "zyzb_jzzsyl"));        // 摊薄净资产收益率%
-                    SetIfAbsent(row, "gross_margin", D(z.Latest, "zyzb_xsmll"));        // 销售毛利率%
-                    SetIfAbsent(row, "revenue_yoy", D(z.Latest, "zyzb_yysrtb"));        // 营收同比%
-                    SetIfAbsent(row, "net_income_yoy", D(z.Latest, "zyzb_jlrtbzzl"));   // 净利同比%
+                    row["announce_date"] = row["period_end"];
+                    SetDbFirst(row, "eps_basic", D(z.Latest, "zyzb_mgsy"));             // 基本每股收益
+                    SetDbFirst(row, "eps_diluted", D(z.Latest, "zyzb_tbmgsy"));         // 摊薄每股收益
+                    SetDbFirst(row, "bps", D(z.Latest, "zyzb_mgjzc"));                  // 每股净资产
+                    SetDbFirst(row, "ocfps", D(z.Latest, "zyzb_mgxjll"));               // 每股经营现金流
+                    SetDbFirst(row, "roe", D(z.Latest, "zyzb_pjjzcsyl"));               // 平均净资产收益率%
+                    SetDbFirst(row, "roe_diluted", D(z.Latest, "zyzb_jzzsyl"));         // 摊薄净资产收益率%
+                    SetDbFirst(row, "gross_margin", D(z.Latest, "zyzb_xsmll"));         // 销售毛利率%
+                    SetDbFirst(row, "revenue_yoy", D(z.Latest, "zyzb_yysrtb"));         // 营收同比%
+                    SetDbFirst(row, "net_income_yoy", D(z.Latest, "zyzb_jlrtbzzl"));    // 净利同比%
+                    // 资产负债率 = 负债合计/资产总计(zcfzb)
+                    var zc0 = await _f10Reader.GetLatestAsync(code, "zcfzb", ct);
+                    if (zc0 != null)
+                    {
+                        SetDbFirst(row, "total_assets", D(zc0.Latest, "zcfzb_zczj"));
+                        var debt = D(zc0.Latest, "zcfzb_ldfzhj");
+                        var ndebt = D(zc0.Latest, "zcfzb_fldfzhj");
+                        var assets = D(zc0.Latest, "zcfzb_zczj");
+                        if (debt.HasValue && ndebt.HasValue && assets is > 0)
+                        {
+                            SetDbFirst(row, "debt_to_asset_ratio",
+                                Math.Round((debt.Value + ndebt.Value) / assets.Value * 100, 4));
+                        }
+                    }
+                    // 净利率 = 净利润/营业收入(lyb)
+                    var l0 = await _f10Reader.GetLatestAsync(code, "lyb", ct);
+                    if (l0 != null)
+                    {
+                        var ni = D(l0.Latest, "lyb_wjlr");
+                        var rev = D(l0.Latest, "lyb_yyyzsr");
+                        if (ni.HasValue && rev is > 0)
+                        {
+                            SetDbFirst(row, "net_margin", Math.Round(ni.Value / rev.Value * 100, 4));
+                        }
+                        SetDbFirst(row, "net_income", ni);
+                        SetDbFirst(row, "revenue", rev);
+                    }
+                    // 经营现金/营收 = 经营净额/营业收入(xjllb/lyb)
+                    var x0 = await _f10Reader.GetLatestAsync(code, "xjllb", ct);
+                    if (x0 != null && l0 != null)
+                    {
+                        var ocf = D(x0.Latest, "xjllb_jyhdcsdxjllje");
+                        var rev = D(l0.Latest, "lyb_yyyzsr");
+                        if (ocf.HasValue && rev is > 0)
+                        {
+                            SetDbFirst(row, "operating_cash_to_revenue",
+                                Math.Round(ocf.Value / rev.Value * 100, 4));
+                        }
+                    }
                     // 存货周转率 = 营业成本/平均存货(上一报告期均值, 期初无则单期)
-                    var l = await _f10Reader.GetLatestAsync(code, "lyb", ct);
-                    var zc = await _f10Reader.GetLatestAsync(code, "zcfzb", ct);
-                    var cost = D(l?.Latest, "lyb_qzyycb");
+                    var zc = zc0 ?? await _f10Reader.GetLatestAsync(code, "zcfzb", ct);
+                    var cost = D(l0?.Latest, "lyb_qzyycb");
                     var inv = D(zc?.Latest, "zcfzb_chje");
                     var invPrev = D(zc?.PrevPeriod, "zcfzb_chje");
                     if (cost is > 0 && inv is > 0)
                     {
                         var avg = invPrev is > 0 ? (inv + invPrev) / 2 : inv;
-                        SetIfAbsent(row, "inventory_turnover", Math.Round(cost.Value / avg.Value, 4));
+                        SetDbFirst(row, "inventory_turnover", Math.Round(cost.Value / avg.Value, 4));
                     }
                     break;
                 }
                 case "income":
                 {
                     var l = await _f10Reader.GetLatestAsync(code, "lyb", ct);
-                    var z = await _f10Reader.GetLatestAsync(code, "zyzb", ct);
                     if (l == null) return;
                     row["period_end"] = l.ReportDate.ToString("yyyy-MM-dd");
-                    SetIfAbsent(row, "operating_cost", D(l.Latest, "lyb_qzyycb"));          // 其中:营业成本
-                    SetIfAbsent(row, "selling_expense", D(l.Latest, "lyb_xsfy"));
-                    SetIfAbsent(row, "admin_expense", D(l.Latest, "lyb_glfy"));
-                    SetIfAbsent(row, "rd_expense", D(l.Latest, "lyb_yffy"));
-                    SetIfAbsent(row, "financial_expense", D(l.Latest, "lyb_cwfy"));
-                    SetIfAbsent(row, "non_operating_income", D(l.Latest, "lyb_jyywsr"));    // 加:营业外收入
-                    SetIfAbsent(row, "non_operating_expense", D(l.Latest, "lyb_jyywzc"));   // 减:营业外支出
-                    SetIfAbsent(row, "income_tax", D(l.Latest, "lyb_jsds"));
-                    SetIfAbsent(row, "net_income_attributable", D(l.Latest, "lyb_gsymgsgddjlr"));
-                    SetIfAbsent(row, "net_income_deducted", D(z?.Latest, "zyzb_kfjlr"));    // 扣非净利
-                    SetIfAbsent(row, "diluted_eps", D(z?.Latest, "zyzb_tbmgsy"));
+                    row["announce_date"] = row["period_end"];
+                    SetDbFirst(row, "revenue", D(l.Latest, "lyb_yyyzsr"));              // 营业收入
+                    SetDbFirst(row, "operating_cost", D(l.Latest, "lyb_qzyycb"));       // 其中:营业成本
+                    SetDbFirst(row, "operating_profit", D(l.Latest, "lyb_syylr"));      // 营业利润
+                    SetDbFirst(row, "selling_expense", D(l.Latest, "lyb_xsfy"));
+                    SetDbFirst(row, "admin_expense", D(l.Latest, "lyb_glfy"));
+                    SetDbFirst(row, "rd_expense", D(l.Latest, "lyb_yffy"));
+                    SetDbFirst(row, "financial_expense", D(l.Latest, "lyb_cwfy"));
+                    SetDbFirst(row, "non_operating_income", D(l.Latest, "lyb_jyywsr"));     // 加:营业外收入
+                    SetDbFirst(row, "non_operating_expense", D(l.Latest, "lyb_jyywzc"));    // 减:营业外支出
+                    SetDbFirst(row, "total_profit", D(l.Latest, "lyb_slrze"));          // 利润总额
+                    SetDbFirst(row, "income_tax", D(l.Latest, "lyb_jsds"));
+                    SetDbFirst(row, "net_income", D(l.Latest, "lyb_wjlr"));             // 净利润
+                    SetDbFirst(row, "net_income_attributable", D(l.Latest, "lyb_gsymgsgddjlr"));
+                    var z1 = await _f10Reader.GetLatestAsync(code, "zyzb", ct);
+                    SetDbFirst(row, "net_income_deducted", D(z1?.Latest, "zyzb_kfjlr"));    // 扣非净利
+                    SetDbFirst(row, "basic_eps", D(z1?.Latest, "zyzb_mgsy"));
+                    SetDbFirst(row, "diluted_eps", D(z1?.Latest, "zyzb_tbmgsy"));
                     break;
                 }
                 case "balance_sheet":
@@ -1870,14 +1951,32 @@ public class MarketDataService : IDisposable
                     var zc = await _f10Reader.GetLatestAsync(code, "zcfzb", ct);
                     if (zc == null) return;
                     row["period_end"] = zc.ReportDate.ToString("yyyy-MM-dd");
-                    SetIfAbsent(row, "cash_and_equivalents", D(zc.Latest, "zcfzb_hbzj"));       // 货币资金
-                    SetIfAbsent(row, "goodwill", D(zc.Latest, "zcfzb_sy"));
-                    SetIfAbsent(row, "total_non_current_liabilities", D(zc.Latest, "zcfzb_fldfzhj"));
-                    SetIfAbsent(row, "short_term_borrowing", D(zc.Latest, "zcfzb_dqjk"));
-                    SetIfAbsent(row, "long_term_borrowing", D(zc.Latest, "zcfzb_cqjk"));
-                    SetIfAbsent(row, "accounts_payable", D(zc.Latest, "zcfzb_yfzk_2"));         // 负债侧应付账款
-                    SetIfAbsent(row, "equity_attributable", D(zc.Latest, "zcfzb_gsymgssyzqyhj"));
-                    SetIfAbsent(row, "minority_interest", D(zc.Latest, "zcfzb_ssgdqy"));
+                    row["announce_date"] = row["period_end"];
+                    SetDbFirst(row, "total_assets", D(zc.Latest, "zcfzb_zczj"));
+                    SetDbFirst(row, "total_current_assets", D(zc.Latest, "zcfzb_ldzchj"));
+                    SetDbFirst(row, "total_non_current_assets", D(zc.Latest, "zcfzb_fldzchj"));
+                    SetDbFirst(row, "cash_and_equivalents", D(zc.Latest, "zcfzb_hbzj"));       // 货币资金
+                    SetDbFirst(row, "accounts_receivable", D(zc.Latest, "zcfzb_yszk"));        // 资产侧应收账款
+                    SetDbFirst(row, "inventory", D(zc.Latest, "zcfzb_chje"));
+                    SetDbFirst(row, "fixed_assets", D(zc.Latest, "zcfzb_gdzcje"));
+                    SetDbFirst(row, "intangible_assets", D(zc.Latest, "zcfzb_wxzc"));
+                    SetDbFirst(row, "goodwill", D(zc.Latest, "zcfzb_sy"));
+                    // 负债合计 = 流动负债合计 + 非流动负债合计
+                    var ld = D(zc.Latest, "zcfzb_ldfzhj");
+                    var fld = D(zc.Latest, "zcfzb_fldfzhj");
+                    SetDbFirst(row, "total_current_liabilities", ld);
+                    SetDbFirst(row, "total_non_current_liabilities", fld);
+                    if (ld.HasValue && fld.HasValue)
+                    {
+                        SetDbFirst(row, "total_liabilities", ld.Value + fld.Value);
+                    }
+                    SetDbFirst(row, "short_term_borrowing", D(zc.Latest, "zcfzb_dqjk"));
+                    SetDbFirst(row, "long_term_borrowing", D(zc.Latest, "zcfzb_cqjk"));
+                    SetDbFirst(row, "accounts_payable", D(zc.Latest, "zcfzb_yfzk_2"));         // 负债侧应付账款
+                    SetDbFirst(row, "total_equity", D(zc.Latest, "zcfzb_syzqyhgdqyhj"));       // 所有者权益合计
+                    SetDbFirst(row, "equity_attributable", D(zc.Latest, "zcfzb_gsymgssyzqyhj"));
+                    SetDbFirst(row, "retained_earnings", D(zc.Latest, "zcfzb_wfplr"));         // 未分配利润
+                    SetDbFirst(row, "minority_interest", D(zc.Latest, "zcfzb_ssgdqy"));
                     break;
                 }
                 case "cash_flow":
@@ -1885,10 +1984,22 @@ public class MarketDataService : IDisposable
                     var x = await _f10Reader.GetLatestAsync(code, "xjllb", ct);
                     if (x == null) return;
                     row["period_end"] = x.ReportDate.ToString("yyyy-MM-dd");
-                    SetIfAbsent(row, "net_investing_cash_flow", D(x.Latest, "xjllb_tzhdcsdxjllje"));
-                    SetIfAbsent(row, "net_financing_cash_flow", D(x.Latest, "xjllb_czhdcsdxjllje"));
-                    SetIfAbsent(row, "capex", D(x.Latest, "xjllb_gjgdzcwxzchqtcqzczfdxj"));
-                    SetIfAbsent(row, "net_cash_change", D(x.Latest, "xjllb_wxjjxjdjwjzje"));    // 五、现金净增加额
+                    row["announce_date"] = row["period_end"];
+                    SetDbFirst(row, "net_operating_cash_flow", D(x.Latest, "xjllb_jyhdcsdxjllje"));
+                    SetDbFirst(row, "net_investing_cash_flow", D(x.Latest, "xjllb_tzhdcsdxjllje"));
+                    SetDbFirst(row, "net_financing_cash_flow", D(x.Latest, "xjllb_czhdcsdxjllje"));
+                    SetDbFirst(row, "capex", D(x.Latest, "xjllb_gjgdzcwxzchqtcqzczfdxj"));
+                    SetDbFirst(row, "net_cash_change", D(x.Latest, "xjllb_wxjjxjdjwjzje"));    // 五、现金净增加额
+                    break;
+                }
+                case "shares":
+                {
+                    var g = await _f10Reader.GetLatestAsync(code, "gbjg", ct);
+                    if (g == null) return;
+                    row["period_end"] = g.ReportDate.ToString("yyyy-MM-dd");
+                    row["announce_date"] = row["period_end"];
+                    SetDbFirst(row, "total_shares", D(g.Latest, "gbjg_zgb"));           // 总股本(股)
+                    SetDbFirst(row, "float_shares", D(g.Latest, "gbjg_ltag"));          // 流通A股(股)
                     break;
                 }
             }

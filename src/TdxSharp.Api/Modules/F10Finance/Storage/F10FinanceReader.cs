@@ -10,7 +10,7 @@ namespace TdxSharp.Api.Modules.F10Finance.Storage;
 public interface IF10FinanceReader
 {
     /// <summary>
-    /// 取某股某表（zyzb/zcfzb/lyb/xjllb）最新报告期整行 + 上年同期 + 上一报告期。
+    /// 取某股某表（zyzb/zcfzb/lyb/xjllb/gbjg）最新报告期整行 + 上年同期 + 上一报告期。
     /// symbol 为裸 6 位代码；未采集/库不可用返回 null。列名 = 库内 snake_case。
     /// </summary>
     Task<F10FinRows?> GetLatestAsync(string symbol, string table, CancellationToken ct);
@@ -44,6 +44,7 @@ public sealed class F10FinanceReader : IF10FinanceReader
         ["zcfzb"] = "cw_zcfzb",
         ["lyb"] = "cw_lyb",
         ["xjllb"] = "cw_xjllb",
+        ["gbjg"] = "cw_gbjg",
     };
 
     public async Task<F10FinRows?> GetLatestAsync(string symbol, string table, CancellationToken ct)
@@ -134,6 +135,7 @@ public sealed class F10FinanceReader : IF10FinanceReader
         }
         return (date, dict);
     }
+
 }
 
 /// <summary>F10 模块禁用时的空实现（端点照常工作, 仅无库补齐）</summary>
