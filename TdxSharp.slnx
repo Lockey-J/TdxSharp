@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/examples/">
+    <Project Path="examples/TdxSharp.Demo/TdxSharp.Demo.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/TdxSharp.Api/TdxSharp.Api.csproj" />
+    <Project Path="src/TdxSharp/TdxSharp.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TdxSharp.Tests/TdxSharp.Tests.csproj" />
+  </Folder>
+</Solution>

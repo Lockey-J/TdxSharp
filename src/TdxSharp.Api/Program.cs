@@ -1,0 +1,790 @@
+using TdxSharp.Protocol;
+using TdxSharp.Protocol.Models;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using TdxSharp.Api.Services;
+using TdxSharp.Api.Composition;
+using TdxSharp.Api.Modules.F10Finance;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddSingleton<MarketDataService>();
+// F10Finance 独立采集模块（每日 21:00 增量扫描披露，见 docs/F10_FINANCE.md）
+builder.Services.AddF10Finance(builder.Configuration);
+// F10 股票清单用全市场代码表（组合根桥接，F10 模块本身不依赖行情模块）
+builder.Services.AddSingleton<IF10SymbolProvider, MarketDataF10SymbolProvider>();
+builder.Services.ConfigureHttpJsonOptions(o =>
+{
+    // TSP 契约（plugin-development.md「缺字段与空数据」）: 接口不提供的字段必须
+    // 返回 None（显式出现在响应里），缺失字段被 TSP field_map 映射为 null 列。
+    // 不能用 WhenWritingNull 忽略 null——否则财务 sponsor_share/revenue_yoy 等
+    // 可空字段从响应中消失，TSP 侧整列为空（2026-11-25 实测踩坑）。
+});
+var app = builder.Build();
+
+// ---------- HTTP 请求日志（排查问题用）----------
+// 所有 /api 请求记录: 方法、路径、查询串、状态码、耗时。
+// 慢请求(>20s)与 5xx 升级为 Warning——盘中 realtime_all 全市场拉取
+// 正常耗时 30-60s，超时/限流时会体现在这里。
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/api"))
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            await next();
+        }
+        finally
+        {
+            sw.Stop();
+            var httpLogger = context.RequestServices
+                .GetRequiredService<ILoggerFactory>().CreateLogger("TdxSharp.Api.Http");
+            var slow = sw.ElapsedMilliseconds > 20_000;
+            var level = context.Response.StatusCode >= 500 || slow
+                ? LogLevel.Warning
+                : LogLevel.Information;
+            httpLogger.Log(level,
+                "{Method} {Path}{Query} -> {StatusCode} in {ElapsedMs}ms",
+                context.Request.Method, context.Request.Path,
+                context.Request.QueryString, context.Response.StatusCode,
+                sw.ElapsedMilliseconds);
+        }
+    }
+    else
+    {
+        await next();
+    }
+});
+
+// 首页：端点文档（浏览器直接访问 http://host:8090 可见）
+app.MapGet("/", () => Results.Text("""
+    <!DOCTYPE html>
+    <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>TdxSharp.Api 快速测试</title>
+    <style>
+      :root{color-scheme:light dark}
+      body{font-family:system-ui,"Segoe UI",sans-serif;max-width:960px;margin:24px auto;padding:0 16px;line-height:1.55;background:#f8fafc;color:#0f172a}
+      h1{margin:8px 0 2px} .sub{color:#64748b;margin-bottom:18px;font-size:14px}
+      .card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px 16px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.05)}
+      .card h2{font-size:16px;margin:0 0 4px} .desc{font-size:12.5px;color:#64748b;margin:0 0 10px}
+      .row{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end}
+      .field{display:flex;flex-direction:column;font-size:12px;gap:3px}
+      .field label{color:#475569}
+      input,select{padding:6px 9px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;min-width:130px;background:#fff;color:#0f172a}
+      button{padding:7px 16px;border:0;border-radius:6px;background:#2563eb;color:#fff;font-size:13px;cursor:pointer}
+      button:hover{background:#1d4ed8} button:disabled{background:#94a3b8;cursor:wait}
+      pre{background:#0f172a;color:#e2e8f0;padding:10px 12px;border-radius:8px;font-size:12px;overflow:auto;max-height:320px;margin:10px 0 0;white-space:pre-wrap;word-break:break-all}
+      .ok{color:#16a34a;font-weight:600}.bad{color:#dc2626;font-weight:600}.slow{color:#d97706;font-weight:600}
+      .meta{font-size:12px;color:#64748b;margin:6px 0 0}
+      @media (prefers-color-scheme:dark){body{background:#0b1220;color:#e2e8f0}.card{background:#111a2e;border-color:#1e293b}input,select{background:#0b1220;color:#e2e8f0;border-color:#334155}pre{background:#060b18}}
+    </style></head>
+    <body>
+    <h1>📈 TdxSharp.Api</h1>
+    <p class="sub">通达信行情 API 快速测试 · symbol 格式 <code>600519.SH / 000001.SZ / 920001.BJ</code> · 响应格式 <code>{"ok":true,"data":[...]}</code></p>
+    <div id="cards"></div>
+    <p class="meta">提示：realtime_all 为全市场快照（约 30-90 秒）；minute 的日期为空取当日；非交易日返回空数组。</p>
+    <script>
+    const EP = [
+      {name:"实时行情 realtime", desc:"五档合并快照，支持逗号分隔批量", path:"/api/realtime",
+       params:[{key:"symbols",label:"代码",val:"600519.SH,000001.SZ",w:260}]},
+      {name:"五档盘口 depth5", desc:"买一至买五 / 卖一至卖五", path:"/api/depth5",
+       params:[{key:"symbols",label:"代码",val:"600519.SH",w:260}]},
+      {name:"日线 K 线 daily", desc:"全量历史，API 内自动分页", path:"/api/daily",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"start_time",label:"开始日期",type:"date",val:""},
+               {key:"end_time",label:"结束日期",type:"date",val:""}]},
+      {name:"1 分钟线 minute", desc:"分笔合成 OHLC；日期为空取当日", path:"/api/minute",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"date",label:"日期(可选)",type:"date",val:""}]},
+      {name:"复权因子 adj_factor", desc:"纯乘法因子（送转精确）", path:"/api/adj_factor",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"}]},
+      {name:"财务信息 financial", desc:"股本/净利润/净资产/股东户数", path:"/api/financial",
+       params:[{key:"symbols",label:"代码",val:"600519.SH",w:260}]},
+      {name:"代码表 instruments", desc:"按类型过滤股票/ETF/指数", path:"/api/instruments",
+       params:[{key:"asset_type",label:"类型",type:"select",val:"stock",opts:["stock","etf","index"]}]},
+      {name:"全市场快照 realtime_all", desc:"全部 A 股一次返回（慢，60 秒缓存）", path:"/api/realtime_all", params:[]},
+      {name:"分时图 history_minute", desc:"价格快照序列（非 OHLC）；日期为空取当日", path:"/api/history_minute",
+       params:[{key:"symbols",label:"代码",val:"600519.SH"},
+               {key:"date",label:"日期(可选)",type:"date",val:""}]},
+      {name:"前复权日线 kline_qfq", desc:"仿射复权，对齐通达信桌面端", path:"/api/kline_qfq",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"start_time",label:"开始日期",type:"date",val:"2026-01-01"},
+               {key:"end_time",label:"结束日期",type:"date",val:""}]},
+      {name:"后复权日线 kline_hfq", desc:"同上，后复权", path:"/api/kline_hfq",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"start_time",label:"开始日期",type:"date",val:"2026-01-01"},
+               {key:"end_time",label:"结束日期",type:"date",val:""}]},
+      {name:"集合竞价 call_auction", desc:"逐笔集合竞价（9:15-9:25）", path:"/api/call_auction",
+       params:[{key:"symbols",label:"代码",val:"600519.SH"}]},
+      {name:"F10 公司资料 company", desc:"分类目录（公司概况/财务分析…）", path:"/api/company",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"}]},
+      {name:"板块成分 blocks", desc:"block 文件 + tdxzs 回填指数代码", path:"/api/blocks",
+       params:[{key:"file",label:"板块文件",type:"select",val:"block_gn.dat",opts:["block_gn.dat","block_zs.dat","block_fg.dat","block_hy.dat","block.dat"]}]},
+      {name:"zhb 配置解析", desc:"tdxzs/tdxbk/tdxhy/spblock/stat/stat2/xgsg/bjmore", path:"/api/zhb",
+       params:[{key:"part",label:"配置项",type:"select",val:"tdxzs",opts:["tdxzs","tdxbk","tdxhy","spblock","stat","stat2","xgsg","bjmore"]}]},
+      {name:"扩展行情·市场表", desc:"期货/港股/外盘市场列表（7727）", path:"/api/ex/markets", params:[]},
+      {name:"扩展行情·五档 ex_quote", desc:"单品种五档（原始报价单位）", path:"/api/ex/quote",
+       params:[{key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"code",label:"代码",val:"IF2609"}]},
+      {name:"扩展行情·K线 ex_bars", desc:"category: 0日 1月 2周 3时 4分 5分5 6分15 7分30 8分60", path:"/api/ex/bars",
+       params:[{key:"category",label:"周期",type:"number",val:"0"},
+               {key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"code",label:"代码",val:"IF2609"},
+               {key:"count",label:"数量",type:"number",val:"50"}]},
+      {name:"扩展行情·分时 ex_minute", desc:"当日分时", path:"/api/ex/minute",
+       params:[{key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"code",label:"代码",val:"IF2609"}]},
+      {name:"扩展行情·分笔 ex_trade", desc:"当日分笔成交", path:"/api/ex/trade",
+       params:[{key:"market",label:"市场号",type:"number",val:"8"},
+               {key:"code",label:"代码",val:"IF2609"}]},
+      {name:"F10·TQLEX 原始探测", desc:"通达信 F10 财务接口直连（不落库，看返回结构）", path:"/api/f10/tqlex",
+       params:[{key:"symbol",label:"代码",val:"600519.SH"},
+               {key:"table",label:"表",type:"select",val:"zyzb",opts:["zyzb","zcfzb","lyb","xjllb","gbjg"]}]},
+      {name:"F10·单股采集落库", desc:"5 表全量采集并 upsert 到 cw_f10（POST，幂等）", path:"/api/f10/collect",
+       method:"POST",
+       params:[{key:"__path",label:"代码",val:"600519.SH",w:200}],
+       buildPath:(p)=>{const s=p["__path"].trim();return "/api/f10/collect/"+encodeURIComponent(s);}},
+      {name:"F10·手动增量扫描", desc:"全市场扫披露差异并补采（与每日21:00定时同逻辑，POST）", path:"/api/f10/scan",
+       method:"POST", params:[]},
+      {name:"F10·全市场重采", desc:"后台强制全量重采 5 表（POST，约2小时，慎点）", path:"/api/f10/collect-all",
+       method:"POST", params:[]},
+      {name:"F10·采集进度", desc:"调度状态/计数/库内覆盖（每日21:00自动）", path:"/api/f10/progress", params:[]},
+      {name:"F10·查询 cw_f10", desc:"单股整期（zyzb/zcfzb/lyb/xjllb/gbjg，报告期降序）", path:"/api/f10/zyzb/600519",
+       buildPath:(p)=>"/api/f10/"+p["__table"]+"/"+encodeURIComponent(p["__symbol"]),
+       params:[{key:"__table",label:"表",type:"select",val:"zyzb",opts:["zyzb","zcfzb","lyb","xjllb","gbjg"]},
+               {key:"__symbol",label:"代码",val:"600519.SH"}]},
+      {name:"F10·横截面查询", desc:"全市场某报告期（走 idx_rd 二级索引）", path:"/api/f10/zyzb",
+       buildPath:(p)=>"/api/f10/"+p["__table"]+"?date="+encodeURIComponent(p["date"]),
+       params:[{key:"__table",label:"表",type:"select",val:"zyzb",opts:["zyzb","zcfzb","lyb","xjllb","gbjg"]},
+               {key:"date",label:"报告期",type:"date",val:"2026-09-30"}]},
+    ];
+
+    const el = id => document.getElementById(id);
+    document.getElementById("cards").innerHTML = EP.map((e,i) => `
+      <div class="card">
+        <h2>${e.name} <code style="font-size:11px;color:#94a3b8">${e.path}</code></h2>
+        <p class="desc">${e.desc}</p>
+        <div class="row" id="row${i}">
+          ${e.params.map(p => `<div class="field"><label>${p.label}</label>
+            ${p.type==="select"
+              ? `<select id="p${i}_${p.key}">${p.opts.map(o=>`<option ${o===p.val?"selected":""}>${o}</option>`).join("")}</select>`
+              : `<input id="p${i}_${p.key}" type="${p.type||"text"}" value="${p.val||""}" style="min-width:${p.w||140}px">`}
+          </div>`).join("")}
+          <button onclick="test(${i},this)">⚡ 测试</button>
+        </div>
+        <div class="meta" id="meta${i}" hidden></div>
+        <pre id="out${i}" hidden></pre>
+      </div>`).join("");
+
+    async function test(i, btn) {
+      const e = EP[i];
+      const vals = {};
+      const qs = new URLSearchParams();
+      e.params.forEach(p => {
+        const v = el(`p${i}_${p.key}`).value.trim();
+        vals[p.key] = v;
+        if (v && !p.key.startsWith("__")) qs.set(p.key, v);
+      });
+      const url = e.buildPath ? e.buildPath(vals)
+        : e.path + (qs.toString() ? "?" + qs.toString() : "");
+      const method = e.method || "GET";
+      btn.disabled = true; btn.textContent = "请求中…";
+      const meta = el(`meta${i}`), out = el(`out${i}`);
+      meta.hidden = false; out.hidden = false;
+      meta.innerHTML = `<span class="slow">请求中…</span> <code style="font-size:11px">${method} ${url}</code>`;
+      const t0 = performance.now();
+      try {
+        const r = await fetch(url, { method });
+        const ms = Math.round(performance.now() - t0);
+        const j = await r.json();
+        const ok = j.ok === true && r.status === 200;
+        const n = Array.isArray(j.data) ? `（${j.data.length} 条）` : "";
+        meta.innerHTML = `${ok ? '<span class="ok">✔ 成功</span>' : '<span class="bad">✘ 失败</span>'}
+          ${n} 耗时 ${ms}ms <code style="font-size:11px">${url}</code>`;
+        let text = JSON.stringify(j, null, 2);
+        if (text.length > 20000) text = text.slice(0, 20000) + "\n… (已截断，完整共 " + text.length + " 字符)";
+        out.textContent = text;
+      } catch (err) {
+        const ms = Math.round(performance.now() - t0);
+        meta.innerHTML = `<span class="bad">✘ 网络错误</span> 耗时 ${ms}ms · ${err}`;
+        out.textContent = String(err);
+      }
+      btn.disabled = false; btn.textContent = "⚡ 测试";
+    }
+    </script></body></html>
+    """, "text/html; charset=utf-8"));
+
+// 统一响应包装：{"ok":true,"data":[...]} / {"ok":false,"error":"..."}
+object Wrap(object? data) => new { ok = true, data };
+object WrapError(string msg) => new { ok = false, error = msg };
+
+// F10Finance 独立采集模块端点（/api/f10/*，每日 21:00 自动增量见 F10CollectorService）
+app.MapF10Endpoints();
+
+app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
+
+// 连接池状态：各连接的服务器地址（负载均衡验证）
+app.MapGet("/api/debug/pool", (MarketDataService svc) =>
+{
+    var keys = svc.PoolKeys();
+    return Results.Ok(new { ok = true, servers = keys, distinct = keys.Distinct().Count() });
+});
+
+// instruments: 代码表
+app.MapGet("/api/instruments", async (string? asset_type, MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        var data = await svc.GetInstrumentsAsync(asset_type ?? "stock", ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// ---------- tickflow SDK 兼容路由 (2026-11-27) ----------
+//
+// TSP 个股维表经 tickflow SDK 的 tf.exchanges.get_instruments(ex, instrument_type="stock")
+// 拉取，SDK 硬编码请求 GET /v1/exchanges/{exchange}/instruments?type=stock 并读 response["data"]。
+// 此前 tdxsharp 只有 /api/instruments，SDK 逐市失败仅 warning 不中断 → TSP 维表静默残缺(2826/5584)。
+// 这里把 GetInstrumentsAsync 结果按 tickflow Instrument 契约
+// (symbol/code/exchange/region/name/type/ext) 适配输出，TSP 的 tickflow_base_url 指向
+// tdxsharp 即可直接同步到全量 5584 只。
+string TfType(string assetType) => assetType switch
+{
+    "etf" => "etf",
+    "index" => "index",
+    _ => "stock",
+};
+
+app.MapGet("/v1/exchanges", async (MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        var data = await svc.GetInstrumentsAsync("stock", ct);
+        var byEx = new[] { "SH", "SZ", "BJ" }.Select(ex => new
+        {
+            exchange = ex,
+            region = "CN",
+            count = data.Count(x => (string)((dynamic)x).exchange == ex),
+        }).ToList();
+        return Results.Ok(new { data = byEx });
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+app.MapGet("/v1/exchanges/{exchange}/instruments",
+    async (string exchange, string? type, MarketDataService svc, CancellationToken ct) =>
+{
+    if (exchange is not ("SH" or "SZ" or "BJ"))
+    {
+        return Results.Json(WrapError($"不支持的交易所 {exchange} (仅 SH/SZ/BJ)"), statusCode: 404);
+    }
+    try
+    {
+        var assetType = type switch
+        {
+            "etf" => "etf",
+            "index" => "index",
+            "stock" or null or "" => "stock",
+            _ => "stock", // bond/fund 等暂由 stock 号段近似; TSP 仅用 stock
+        };
+        // 磁盘缓存优先: 全页拉取最长 180s, SDK 端 30s 超时 × 3 重试也扛不住,
+        // 缓存由内存维表每次成功重建时落盘, 冷启动后首个扫描轮即就绪
+        JsonNode? allNode = null;
+        var diskJson = assetType == "stock" ? svc.TryGetInstrumentsDiskCacheJson() : null;
+        if (diskJson != null)
+        {
+            try
+            {
+                allNode = JsonNode.Parse(diskJson);
+            }
+            catch
+            {
+                // 缓存损坏 → 走实时
+            }
+        }
+        if (allNode == null)
+        {
+            var all = await svc.GetInstrumentsAsync(assetType, ct);
+            allNode = JsonSerializer.SerializeToNode(all);
+        }
+        var data = allNode!.AsArray()
+            .Where(n => n is not null && (string?)n["exchange"] == exchange)
+            .Select(n => new
+            {
+                symbol = (string?)n["symbol"],           // 已是 601666.SH 形态
+                code = (string?)n["code"],
+                exchange = (string?)n["exchange"],
+                region = "CN",
+                name = (string?)n["name"],
+                type = TfType(assetType),
+                ext = (object?)null,
+            })
+            .ToList();
+        return Results.Ok(new { data, count = data.Count, exchange });
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// daily: 日线
+app.MapGet("/api/daily", async (string symbol, DateTime? start_time, DateTime? end_time,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetDailyAsync(symbol, start_time, end_time, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// realtime: 实时行情（支持逗号分隔批量）
+app.MapGet("/api/realtime", async (string symbols, MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbols))
+    {
+        return Results.Json(WrapError("缺少 symbols"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetRealtimeAsync(symbols.Split(','), ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// DEBUG: 单页代码表诊断（临时）
+app.MapGet("/api/debug/codepage", async (byte exchange, ushort start, MarketDataService svc, CancellationToken ct) =>
+{
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    try
+    {
+        var resp = await svc.DebugCodePageAsync((Exchange)exchange, start, ct);
+        sw.Stop();
+        return Results.Ok(new { ok = true, ms = sw.ElapsedMilliseconds, count = resp.Count, first = resp.List.FirstOrDefault()?.Symbol });
+    }
+    catch (Exception e)
+    {
+        sw.Stop();
+        return Results.Ok(new { ok = false, ms = sw.ElapsedMilliseconds, error = e.Message, inner = e.InnerException?.Message });
+    }
+});
+
+// realtime_all: 全市场实时快照（无参数，缓存 60 秒，TSP realtime 数据集契约）
+app.MapGet("/api/realtime_all", async (MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        var data = await svc.GetRealtimeAllAsync(ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// depth5: 五档盘口
+app.MapGet("/api/depth5", async (string symbols, MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbols))
+    {
+        return Results.Json(WrapError("缺少 symbols"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetDepth5Async(symbols.Split(','), ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// minute: 1 分钟线（由分笔成交合成，date 为空取当日）
+// TSP YAML 源参数名映射: start_param=date, end_param=end。
+// end 是 end_time 的别名——缺了它窗口终点绑定不上, 窗口模式退化为 date 单日模式,
+// 曾导致"5 天同步只有窗口第一天落盘"。
+app.MapGet("/api/minute", async (string symbol, DateTime? date, DateTime? start_time, DateTime? end_time,
+    DateTime? end, DateTime? start,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+    try
+    {
+        // YAML end_param 风格 (date=窗口起点, end=窗口终点): 无 start_time/start 时
+        // 把 date 提升为窗口起点, 否则窗口退化为终点单日
+        var st = start_time ?? start;
+        var et = end_time ?? end;
+        if (st == null && et != null)
+        {
+            st = date;
+        }
+        var data = await svc.GetMinuteAsync(symbol, date, st, et, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// financial: 财务信息（table=metrics/income/balance_sheet/cash_flow/shares，与 TSP 财务表契约对齐）
+app.MapGet("/api/financial", async (string symbols, string? table, string? latest,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbols))
+    {
+        return Results.Json(WrapError("缺少 symbols"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetFinancialAsync(symbols.Split(','),
+            table ?? "metrics", ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// DEBUG: 历史分笔原始响应诊断（临时）
+app.MapGet("/api/debug/histtrade", async (string code, string date, MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        var i = TdxSharp.Protocol.Market.ParseInstrument(code);
+        var f = TdxSharp.Protocol.Models.HistoryTradeMessage.Frame(date, code, 0, 10);
+        var raw = await svc.DebugSendAsync(f, ct);
+        var resp = (TdxSharp.Protocol.Response?)raw;
+        var data = resp?.Data ?? Array.Empty<byte>();
+        return Results.Ok(new
+        {
+            ok = true,
+            dataLen = data.Length,
+            headHex = Convert.ToHexString(data, 0, Math.Min(24, data.Length)),
+            num = data.Length >= 2 ? BitConverter.ToUInt16(data, 0) : 0,
+        });
+    }
+    catch (Exception e)
+    {
+        return Results.Ok(new { ok = false, error = e.Message, inner = e.InnerException?.Message });
+    }
+});
+
+// debug: 连接池预热（并行建连全部 PoolSize 连接, 返回建连耗时分解）
+app.MapGet("/api/debug/pool_warmup", async (MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        var data = await svc.WarmupPoolAsync(ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// debug: 1 分钟 K 直取探测（对齐 TdxQuant count 模式的前期验证, 之后可移除）
+app.MapGet("/api/debug/kline1m", async (string symbol, int? count, MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetMinuteKlineProbeAsync(symbol, count ?? 800, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// history_minute: 分时图（价格快照序列，date 为空取当日）
+app.MapGet("/api/history_minute", async (string symbols, DateTime? date,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbols))
+    {
+        return Results.Json(WrapError("缺少 symbols"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetMinuteChartAsync(symbols, date, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// kline_qfq / kline_hfq: 前/后复权日线（对齐通达信桌面端）
+app.MapGet("/api/kline_qfq", async (string symbol, DateTime? start_time, DateTime? end_time,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetAdjustedKlineAsync(symbol, start_time, end_time, qfq: true, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+app.MapGet("/api/kline_hfq", async (string symbol, DateTime? start_time, DateTime? end_time,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetAdjustedKlineAsync(symbol, start_time, end_time, qfq: false, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// call_auction: 集合竞价
+app.MapGet("/api/call_auction", async (string symbols, MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbols))
+    {
+        return Results.Json(WrapError("缺少 symbols"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetCallAuctionAsync(symbols, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// company: F10 分类目录；company_content: F10 内容
+app.MapGet("/api/company", async (string symbol, MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetCompanyAsync(symbol, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+app.MapGet("/api/company_content", async (string symbol, string filename, uint? start, uint? length,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol) || string.IsNullOrWhiteSpace(filename))
+    {
+        return Results.Json(WrapError("缺少 symbol 或 filename"), statusCode: 400);
+    }
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetCompanyContentAsync(symbol, filename,
+            start ?? 0, length ?? 30000, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// blocks: 板块成分（file 默认概念板块；block_zs/block_fg/block_hy/block.dat）
+app.MapGet("/api/blocks", async (string? file, MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetBlocksAsync(file ?? BlockConsts.BlockFileGN, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// zhb: 板块/配置数据解析（part=tdxzs/tdxbk/tdxhy/spblock/stat/stat2/xgsg/bjmore）；zhb_raw: 原始字节存在性
+app.MapGet("/api/zhb", async (string part, MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(part))
+    {
+        return Results.Json(WrapError("缺少 part"), statusCode: 400);
+    }
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetZhbPartAsync(part, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+app.MapGet("/api/zhb_raw", async (string file, MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetZhbRawAsync(file, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// ===== 扩展行情（期货/港股/外盘，7727）=====
+app.MapGet("/api/ex/markets", async (MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetExMarketsAsync(ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+app.MapGet("/api/ex/instruments", async (byte? market, uint? start, ushort? count,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetExInstrumentsAsync(market ?? 0, start ?? 0, count ?? 100, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+app.MapGet("/api/ex/quote", async (byte market, string code, MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetExQuoteAsync(market, code, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+app.MapGet("/api/ex/bars", async (byte category, byte market, string code, ushort? start, ushort? count,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetExBarsAsync(category, market, code,
+            start ?? 0, count ?? 800, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+app.MapGet("/api/ex/minute", async (byte market, string code, MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetExMinuteAsync(market, code, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+app.MapGet("/api/ex/trade", async (byte market, string code, MarketDataService svc, CancellationToken ct) =>
+{
+    try
+    {
+        return Results.Ok(Wrap(await svc.GetExTradeAsync(market, code, ct)));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// adj_factor: 纯乘法复权因子（送转精确；含分红建议改用前复权价）
+app.MapGet("/api/adj_factor", async (string symbol, MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetAdjFactorsAsync(symbol, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// 启动预热（fire-and-forget）: 服务启动 3 秒后后台并行建连 50 个 + 预热标的维表。
+// 配合每日盘前自动重启（清缓存）实现无人值守: 重启 → 自动预热 → 全天实时请求毫秒级。
+// 不阻塞服务启动; 失败不重试（下次请求会按需重建, 仅慢 20 秒）。
+_ = Task.Run(async () =>
+{
+    try
+    {
+        await Task.Delay(3000); // 等 Kestrel 监听与日志系统就绪
+        var svc = app.Services.GetRequiredService<MarketDataService>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await svc.WarmupPoolAsync(CancellationToken.None);
+        app.Logger.LogInformation(
+            "启动预热完成（建连+维表）, 耗时 {Ms}ms — 实时/分钟/日K 各端点已就绪",
+            sw.ElapsedMilliseconds);
+    }
+    catch (Exception e)
+    {
+        app.Logger.LogWarning("启动预热失败（首次请求将按需重建）: {Msg}", e.Message);
+    }
+});
+
+app.Run();

@@ -1,0 +1,26 @@
+# .NET 构建产物
+bin/
+obj/
+out/
+publish/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# 运行时缓存
+cache/
+
+# 本地开发凭据(真实连接串等)
+**/appsettings.Development.json
+*.env
+
+# 日志与临时文件
+*.log
+tmp/
+
+# 测试结果
+TestResults/

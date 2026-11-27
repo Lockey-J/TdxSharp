@@ -1,0 +1,2363 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using TdxSharp;
+using TdxSharp.Api.Modules.F10Finance.Storage;
+using TdxSharp.Protocol;
+using TdxSharp.Protocol.Models;
+
+namespace TdxSharp.Api.Services;
+
+/// <summary>
+/// 共享行情连接管理：标准行情单例复用（带断线重连），
+/// 请求经信号量串行化以适配通达信单连接的请求-响应模型。
+/// </summary>
+public class MarketDataService : IDisposable
+{
+    // 连接池：多条并行连接摊薄单连接的网络 RTT 开销（服务器出网链路较慢）。
+    // 默认 12 条，分散到 12 台不同服务器（Hosts.All 共 41 台），
+    // 单服务器策略（2026-11-25 按需求去除多行情服务器轮询）。
+    // 请求 round-robin 轮询分发。默认 50 并发连接（2026-11-25 压测验证:
+    // 50 连接单服务器 311 req/s = 24902 标的/秒零限流, 实时快照接口容量富余）。
+    // 可用环境变量调整: TDX_POOL_SIZE（总连接数, 1~200）、TDX_POOL_PER_HOST（每台上限）。
+    // 2026-11-26 按需求改回多台分布: 4 台 x 每台 40 = 160 连接（单台 TDX 登录会话
+    // 上限实测约 50, 每台 40 安全; slot 按组映射服务器, DialHostsAsync 保留故障回退）。
+    private static readonly int PoolSize = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_POOL_SIZE"), out var n) && n > 0 ? n : 160,
+        1, 200);
+    private static readonly int PerHost = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_POOL_PER_HOST"), out var ph) && ph > 0 ? ph : 40,
+        1, 45);
+    private readonly StConn?[] _pool = new StConn[PoolSize];
+    private readonly SemaphoreSlim[] _gates;
+    private int _rr;
+    // 每个 slot 独立建连锁: 大池(50 连接)惰性建立时, 全局单锁会让建连串行
+    // （50 × ~0.4s ≈ 20 秒, 2026-11-25 实测首次 realtime_all 17.7s 的主因）；
+    // per-slot 锁允许多连接并行拨号, 首次请求建连 ~1-2 秒。
+    private readonly SemaphoreSlim[] _initGates;
+    private readonly ILogger<MarketDataService> _logger;
+    private readonly IF10FinanceReader? _f10Reader;
+
+    public MarketDataService(ILogger<MarketDataService> logger, IF10FinanceReader? f10Reader = null)
+    {
+        _logger = logger;
+        _f10Reader = f10Reader;
+        _gates = Enumerable.Range(0, PoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+        _initGates = Enumerable.Range(0, PoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+        EnsureFloatSharesAsync(); // 后台 F10 流通股本补全 (24h 刷新)
+        StartIntradaySweepLoop(); // 盘中全市场快照扫描 → 分钟线聚合器 (~2s 一轮)
+    }
+
+    private async Task<StConn> GetConnAsync(int index, CancellationToken ct)
+    {
+        var conn = _pool[index];
+        if (conn != null && conn.Connected)
+        {
+            return conn;
+        }
+        var initGate = _initGates[index];
+        await initGate.WaitAsync(ct);
+        try
+        {
+            conn = _pool[index];
+            if (conn != null && conn.Connected)
+            {
+                return conn;
+            }
+            // 多台分布策略（2026-11-26 按需求恢复）: slot 按组映射服务器——
+            // slot 0-39 → 首台、40-79 → 第二台……每台 40 连接（TDX 登录会话
+            // 上限约 50/台, 40 安全）。DialHostsAsync 从映射台开始、保留故障
+            // 回退（映射台不可用时自动漂移下一台, 恢复后 slot 重建回归映射台）。
+            var hostIdx = (index / PerHost) % Hosts.All.Length;
+            var rotated = Hosts.All.Skip(hostIdx).Concat(Hosts.All.Take(hostIdx)).ToArray();
+            conn = await StConn.DialHostsAsync(rotated, new ConnectionOptions
+            {
+                Redial = true,
+                TimeoutMs = 10000,
+            }).WaitAsync(TimeSpan.FromSeconds(60), ct);
+            conn.Disconnected += key => _logger.LogWarning("行情连接[{Index}]断开: {Key}", index, key);
+            conn.Reconnected += key => _logger.LogInformation("行情连接[{Index}]已重连: {Key}", index, key);
+            _pool[index] = conn;
+            if (index == 0) _conn0 = conn;
+            return conn;
+        }
+        finally
+        {
+            initGate.Release();
+        }
+    }
+
+    /// <summary>连接池中各连接的服务器地址（触发惰性建立后返回）</summary>
+    public string[] PoolKeys()
+    {
+        var keys = new string?[PoolSize];
+        for (int i = 0; i < PoolSize; i++)
+        {
+            keys[i] = GetConnAsync(i, CancellationToken.None).GetAwaiter().GetResult().Key;
+        }
+        return keys.Where(k => k != null).Cast<string>().ToArray();
+    }
+
+    /// <summary>调试用原始响应访问（走连接池第一个连接）</summary>
+    /// <summary>调试：发送帧并返回原始 Response（临时切直通解码）</summary>
+    public async Task<object?> DebugSendAsync(Frame f, CancellationToken ct)
+    {
+        var conn = await GetConnAsync(0, ct);
+        var original = conn.Connection.Decode;
+        conn.Connection.Decode = (r, _) => r;
+        try
+        {
+            return await conn.Connection.SendFrameAsync(f, null, ct);
+        }
+        finally
+        {
+            conn.Connection.Decode = original;
+        }
+    }
+
+    private StConn? _conn0;
+
+    /// <summary>轮询取连接执行请求；失败等重连后重试</summary>
+    private async Task<T> SendAsync<T>(Func<StConn, Task<T>> action, CancellationToken ct,
+        int timeoutSec = 20, int retries = 2)
+    {
+        int slot = Interlocked.Increment(ref _rr) % PoolSize;
+        for (int attempt = 0; ; attempt++)
+        {
+            var conn = await GetConnAsync(slot, ct);
+            await _gates[slot].WaitAsync(ct);
+            try
+            {
+                return await action(conn).WaitAsync(TimeSpan.FromSeconds(timeoutSec), ct);
+            }
+            catch (Exception e) when (attempt < retries && !ct.IsCancellationRequested)
+            {
+                _logger.LogError(e, "请求失败（第 {Attempt} 次），等待重连后重试", attempt + 1);
+                // 协议失步（数据长度不足等）：TCP 仍连着但解码流已错位, 之后会静默
+                // 返回空帧毒化整个池位。强制丢弃重建, 让 GetConnAsync 拨新连接。
+                if (e is InvalidDataException && conn != null)
+                {
+                    _logger.LogWarning("连接[{Slot}]协议失步，强制重建: {Key}", slot, conn.Key);
+                    try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+                    _pool[slot] = null;
+                    if (slot == 0) _conn0 = null;
+                }
+                await Task.Delay(2000, ct);
+            }
+            finally
+            {
+                _gates[slot].Release();
+            }
+        }
+    }
+
+    /// <summary>并行执行一批请求（各连接独立），返回 (索引, 结果或异常)</summary>
+    private async Task<List<object>> SendParallelAsync<T>(string[] symbols,
+        Func<StConn, string, CancellationToken, Task<T>> action, CancellationToken ct)
+    {
+        var tasks = symbols.Select(async (sym, idx) =>
+        {
+            int slot = Interlocked.Increment(ref _rr) % PoolSize;
+            for (int attempt = 0; ; attempt++)
+            {
+                var conn = await GetConnAsync(slot, ct);
+                await _gates[slot].WaitAsync(ct);
+                try
+                {
+                    return (Sym: sym, Ok: true, Data: (object?)await action(conn, sym, ct).WaitAsync(TimeSpan.FromSeconds(30), ct), Err: (string?)null);
+                }
+                catch (Exception e)
+                {
+                    if (attempt >= 1 || ct.IsCancellationRequested)
+                    {
+                        return (Sym: sym, Ok: false, Data: null, Err: e.Message);
+                    }
+                    // 协议失步毒化连接: 同 SendAsync, 强制丢弃重建
+                    if (e is InvalidDataException && conn != null)
+                    {
+                        _logger.LogWarning("并行连接[{Slot}]协议失步，强制重建: {Key} ({Sym})",
+                            slot, conn.Key, sym);
+                        try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+                        _pool[slot] = null;
+                        if (slot == 0) _conn0 = null;
+                    }
+                    await Task.Delay(1500, ct);
+                }
+                finally
+                {
+                    _gates[slot].Release();
+                }
+            }
+        }).ToArray();
+        var results = await Task.WhenAll(tasks);
+        var list = new List<object>();
+        foreach (var r in results)
+        {
+            if (r.Ok && r.Data != null)
+            {
+                if (r.Data is IEnumerable<object> many)
+                {
+                    list.AddRange(many);
+                }
+                else
+                {
+                    list.Add(r.Data);
+                }
+            }
+            else
+            {
+                _logger.LogWarning("批量请求 {Sym} 失败: {Err}", r.Sym, r.Err);
+            }
+        }
+        return list;
+    }
+
+    // ---------- instruments ----------
+
+    // 标的维表缓存: 全市场代码表翻页很重(盘中与修复轮争抢连接可拖到 20 秒),
+    // 且并发重建在 _instrumentsGate 上串行——40 个并发批次同时 miss 时会排队
+    // 20 秒(2026-11-25 realtime_all 实测)。维表日频变化, 缓存 60 分钟足够。
+    private List<object>? _instrumentsStockCache;
+    private DateTime _instrumentsStockCacheTime;
+    private readonly SemaphoreSlim _instrumentsGate = new(1, 1);
+
+    public async Task<List<object>> GetInstrumentsAsync(string assetType, CancellationToken ct)
+    {
+        if (assetType == "stock" && _instrumentsStockCache != null &&
+            DateTime.UtcNow - _instrumentsStockCacheTime < TimeSpan.FromMinutes(60))
+        {
+            return _instrumentsStockCache;
+        }
+        bool acquired = _instrumentsGate.Wait(0);
+        try
+        {
+            if (!acquired)
+            {
+                await _instrumentsGate.WaitAsync(ct);
+                if (assetType == "stock" && _instrumentsStockCache != null &&
+                    DateTime.UtcNow - _instrumentsStockCacheTime < TimeSpan.FromMinutes(60))
+                {
+                    return _instrumentsStockCache;
+                }
+            }
+            var exchanges = assetType switch
+            {
+                "index" => new[] { Exchange.SH, Exchange.SZ },
+                "etf" => new[] { Exchange.SH, Exchange.SZ },
+                _ => new[] { Exchange.SH, Exchange.SZ },
+            };
+        // 北交所不支持标准代码表协议（Go 版注释：北交所使用 zhb 报表来源），
+        // 从 zhb.zip 的 tdxbjmore.cfg 获取代码与名称
+        var bjList = assetType == "stock" ? await GetBjInstrumentsAsync(ct) : new List<object>();
+        var result = new List<object>();
+        foreach (var ex in exchanges)
+        {
+            // 全市场代码表分页多，放宽总超时到 180 秒
+            // 全市场代码表分页多，放宽到 180 秒
+            var resp = await SendAsync(c => c.GetCodeAllAsync(ex, ct), ct, timeoutSec: 180);
+            var suffix = ex == Exchange.SH ? "SH" : ex == Exchange.SZ ? "SZ" : "BJ";
+            foreach (var code in resp.List)
+            {
+                var full = ex.Abbr() + code.Symbol;
+                var kind = assetType;
+                if (assetType == "stock")
+                {
+                    // 按号段过滤：股票数据集只返回股票
+                    if (!Market.IsStock(full))
+                    {
+                        continue;
+                    }
+                }
+                else if (assetType == "etf")
+                {
+                    if (!Market.IsETF(full))
+                    {
+                        continue;
+                    }
+                }
+                else if (assetType == "index")
+                {
+                    if (!Market.IsIndex(full))
+                    {
+                        continue;
+                    }
+                }
+                result.Add(new
+                {
+                    symbol = $"{code.Symbol}.{suffix}",
+                    name = code.Name,
+                    code = code.Symbol,
+                    exchange = suffix,
+                    asset_type = kind,
+                    source = "tdx",
+                });
+            }
+        }
+        result.AddRange(bjList);
+        if (assetType == "stock")
+        {
+            _instrumentsStockCache = result;
+            _instrumentsStockCacheTime = DateTime.UtcNow;
+            // 三市计数对账日志: TSP 维表曾出现 2826(实际 5584)的同步缺失,
+            // 此日志用于快速判定缺口在 tdxsharp 还是 TSP 同步侧
+            _logger.LogInformation(
+                "股票维表刷新: 共 {Total} (SH {SH} / SZ {SZ} / BJ {BJ})",
+                result.Count,
+                result.Count(x => (string)((dynamic)x).exchange == "SH"),
+                result.Count(x => (string)((dynamic)x).exchange == "SZ"),
+                result.Count(x => (string)((dynamic)x).exchange == "BJ"));
+            WriteInstrumentsDiskCache(result);
+        }
+        return result;
+    }
+    finally
+    {
+        if (acquired)
+        {
+            _instrumentsGate.Release();
+        }
+    }
+    }
+
+    private List<object>? _bjCache;
+
+    // 股票维表磁盘缓存: tickflow 兼容路由用 (SDK 30s 超时扛不住冷启动 180s 全页拉取,
+    // 落盘后 TSP 同步始终秒回; 每次内存缓存成功重建时刷新)
+    private static readonly string _instrumentsDiskPath = Path.Combine(
+        AppContext.BaseDirectory, "cache", "instruments_stock.json");
+
+    /// <summary>磁盘股票维表缓存 JSON(无则 null)。供 tickflow 兼容路由快速返回。</summary>
+    public string? TryGetInstrumentsDiskCacheJson()
+    {
+        try
+        {
+            return File.Exists(_instrumentsDiskPath)
+                ? File.ReadAllText(_instrumentsDiskPath) : null;
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning("股票维表磁盘缓存读取失败(忽略): {Msg}", e.Message);
+            return null;
+        }
+    }
+
+    private void WriteInstrumentsDiskCache(List<object> rows)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_instrumentsDiskPath)!);
+            var json = JsonSerializer.Serialize(rows);
+            File.WriteAllText(_instrumentsDiskPath, json);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning("股票维表磁盘缓存写入失败(忽略): {Msg}", e.Message);
+        }
+    }
+
+    /// <summary>北交所代码表（来自 zhb.zip 的 tdxbjmore.cfg，缓存）</summary>
+    private async Task<List<object>> GetBjInstrumentsAsync(CancellationToken ct)
+    {
+        if (_bjCache != null)
+        {
+            return _bjCache;
+        }
+        var files = await SendAsync(c => c.GetZhbFilesAsync(ct), ct, timeoutSec: 120);
+        var bj = ReportParser.ParseTdxBjMore(
+            files.GetValueOrDefault(ReportFiles.TdxBjMore, Array.Empty<byte>()));
+        var result = bj.Select(c => (object)new
+        {
+            symbol = $"{c.Symbol}.BJ",
+            name = c.Name,
+            code = c.Symbol,
+            exchange = "BJ",
+            asset_type = "stock",
+            source = "tdx",
+        }).ToList();
+        _bjCache = result;
+        return result;
+    }
+
+    // ---------- daily ----------
+
+    public async Task<List<object>> GetDailyAsync(string symbolsParam, DateTime? start, DateTime? end,
+        CancellationToken ct)
+    {
+        var symbols = symbolsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var results = await SendParallelAsync(symbols,
+            (conn, sym, token) => GetDailyViaAsync(conn, sym, start, end, token), ct);
+        return results;
+    }
+
+    private async Task<List<object>> GetDailyViaAsync(StConn conn, string symbol,
+        DateTime? start, DateTime? end, CancellationToken ct)
+    {
+        var (code, exchange) = ParseSymbol(symbol);
+        var total = start == null ? 800 : CountTradingDays(start.Value, end);
+        var timeoutSec = 20 + (total / 800 + 1) * 15;
+        // 空帧防御（对齐 TdxQuant 失败容错语义）: 限流时日 K 返回合法空响应,
+        // 重试一次; 仍空则该标的 0 行（TSP 侧单批失败隔离, 不阻断全市场遍历）。
+        var t = await conn.GetKlineDayAllAsync(code, total, ct);
+        if (t.List.Count == 0)
+        {
+            await Task.Delay(1000, ct);
+            t = await conn.GetKlineDayAllAsync(code, total, ct);
+        }
+        return FormatDaily(symbol, t, start, end);
+    }
+
+    private List<object> FormatDaily(string symbol, KlineResp resp, DateTime? start, DateTime? end)
+    {
+        var list = new List<object>();
+        foreach (var k in resp.List)
+        {
+            if (start != null && k.Time.Date < start.Value.Date) continue;
+            if (end != null && k.Time.Date > end.Value.Date) continue;
+            list.Add(new
+            {
+                symbol,
+                date = k.Time.ToString("yyyy-MM-dd"),
+                open = k.Open,
+                high = k.High,
+                low = k.Low,
+                close = k.Close,
+                volume = k.Volume,
+                amount = k.Amount,
+                quote_ts = (long?)null,
+            });
+        }
+        return list;
+    }
+
+    private static (string Code, Exchange Exchange) ParseSymbolPair(string symbol) => ParseSymbol(symbol);
+
+    /// <summary>粗估交易日数（自然日的 5/7），确保全量拉取覆盖</summary>
+    private static int CountTradingDays(DateTime start, DateTime? end)
+    {
+        var days = (int)((end ?? DateTime.Today) - start).TotalDays + 10;
+        return Math.Clamp((int)(days * 5.0 / 7) + 30, 800, 20000);
+    }
+
+    // ---------- realtime / depth5 ----------
+
+    // 盘中实时快照缓存: 修复轮每轮 /api/depth5 的 GetQuoteAsync 响应自带完整
+    // OHLC/量额, 顺带写入此缓存; realtime_all 盘中直接从缓存组装全市场快照,
+    // 零额外请求(修复轮满载 12 连接时主动拉取会被饿死, 2026-11-25 实测)。
+    private sealed class IntradayQuoteEntry
+    {
+        public Quote Q { get; set; } = null!;
+        public DateTime Ts { get; set; }
+    }
+    private readonly Dictionary<string, IntradayQuoteEntry> _intradayQuotes = new();
+    private readonly object _intradayQuotesLock = new();
+
+    private List<object>? _realtimeAllCache;
+    private DateTime _realtimeAllCacheTime;
+    private readonly SemaphoreSlim _realtimeAllGate = new(1, 1);
+
+    /// <summary>
+    /// 全市场实时快照（TSP realtime 数据集无参数调用）。
+    /// 全部 A 股分批拉取，结果缓存 60 秒；并发调用共享同一份结果。
+    /// </summary>
+    public Task<CodeResp> DebugCodePageAsync(Exchange ex, ushort start, CancellationToken ct)
+        => SendAsync(c => c.GetCodeAsync(ex, start, ct), ct, timeoutSec: 15);
+
+    public async Task<List<object>> GetRealtimeAllAsync(CancellationToken ct)
+    {
+        // v6 永不阻塞架构 (2026-11-26): 全市场主动拉取实测 9-14s, 与 2s 轮询
+        // 天然冲突——堆叠请求会引发拉取风暴并卡死 (gate 泄漏只是表象)。
+        // 新结构: 响应立即返回(订阅池新鲜 + 池外兜底合并, 毫秒级组装),
+        // 全市场主动拉取后台化(fire-and-forget, 完成后刷新缓存)。
+        // 数据年龄: 订阅池 <=3s(修复轮 3s 刷新), 池外 <=12s(后台拉取周期)。
+
+        // 1. 后台拉取产物 2s 内直接命中
+        if (_realtimeAllCache != null &&
+            DateTime.UtcNow - _realtimeAllCacheTime < TimeSpan.FromSeconds(2))
+        {
+            return _realtimeAllCache;
+        }
+
+        // 2. 组装当前可用: 修复轮顺带缓存(订阅池, 3s 刷新)覆盖池外旧数据
+        List<KeyValuePair<string, IntradayQuoteEntry>> cached;
+        DateTime lastWrite;
+        lock (_intradayQuotesLock)
+        {
+            cached = _intradayQuotes.Select(kv => kv).ToList();
+            lastWrite = cached.Count > 0 ? cached.Max(kv => kv.Value.Ts) : DateTime.MinValue;
+        }
+        var nowLocal = DateTime.Now;
+        var isTradingDay = nowLocal.DayOfWeek is >= DayOfWeek.Monday and <= DayOfWeek.Friday;
+        var cacheIsTodaySession = isTradingDay
+            && lastWrite.Date == nowLocal.Date
+            && (lastWrite.Hour * 60 + lastWrite.Minute) >= 555;
+
+        if (cacheIsTodaySession && cached.Count > 0)
+        {
+            var merged = new Dictionary<string, object>();
+            if (_realtimeAllCache != null)
+            {
+                foreach (object row in _realtimeAllCache)
+                {
+                    try { merged[(string)((dynamic)row).symbol] = row; } catch { }
+                }
+            }
+            foreach (var kv in cached)
+            {
+                merged[kv.Key] = FormatRealtimeRow(kv.Key, kv.Value.Q, null,
+                    new DateTimeOffset(kv.Value.Ts).ToUnixTimeMilliseconds());
+            }
+            if (merged.Count >= 3000)
+            {
+                // 固定按 symbol 排序返回 (2026-11-26 按需求, 下游展示/比对顺序稳定)
+                var mergedList = merged.Values
+                    .OrderBy(r => (string)((dynamic)r).symbol)
+                    .ToList();
+                _realtimeAllCache = mergedList;
+                _realtimeAllCacheTime = DateTime.UtcNow;
+                // 后台拉取触发: 缓存已标 2s TTL, 过期后下一次调用会用后台新数据
+                TryStartBackgroundRealtimePull();
+                return mergedList;
+            }
+        }
+
+        // 3. 冷启动(无订阅池缓存/非交易日) → 同步拉取(gate 保护, 原逻辑)
+        bool gateHeld = _realtimeAllGate.Wait(0);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            if (!gateHeld)
+            {
+                await _realtimeAllGate.WaitAsync(ct);
+                gateHeld = true;
+                if (_realtimeAllCache != null &&
+                    DateTime.UtcNow - _realtimeAllCacheTime < TimeSpan.FromSeconds(2))
+                {
+                    return _realtimeAllCache;
+                }
+            }
+            var symbols = await GetInstrumentsAsync("stock", ct);
+            var codes = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+            var list = new List<object>();
+            const int batch = 80;
+            const int parallelBatches = 50;
+            var failedBatches = 0;
+            var failedSymbols = 0;
+            var batchGate = new SemaphoreSlim(parallelBatches, parallelBatches);
+            var tasks = new List<Task>();
+            var budget = TimeSpan.FromSeconds(90);
+            var totalBatches = (codes.Count + batch - 1) / batch;
+            var doneBatches = 0;
+            for (int i = 0; i < codes.Count; i += batch)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (sw.Elapsed > budget) break;
+                var chunk = codes.Skip(i).Take(batch).ToArray();
+                var batchIndex = i / batch;
+                await batchGate.WaitAsync(ct);
+                tasks.Add(Task.Run(async () =>
+                {
+                    try
+                    {
+                        var rows = await GetRealtimeAsync(chunk, ct);
+                        lock (list) { list.AddRange(rows); }
+                    }
+                    catch (Exception e)
+                    {
+                        Interlocked.Increment(ref failedBatches);
+                        Interlocked.Add(ref failedSymbols, chunk.Length);
+                        _logger.LogWarning("realtime_all 批次 {I} 失败跳过({Count} 只): {Msg}",
+                            batchIndex, chunk.Length, e.Message);
+                    }
+                    finally
+                    {
+                        var doneNow = Interlocked.Increment(ref doneBatches);
+                        if (doneNow % 10 == 0 || doneNow == totalBatches)
+                        {
+                            _logger.LogInformation("realtime_all 进度: {Done}/{Total} 批, 耗时 {Ms}ms",
+                                doneNow, totalBatches, sw.ElapsedMilliseconds);
+                        }
+                        batchGate.Release();
+                    }
+                }, CancellationToken.None));
+            }
+            await Task.WhenAll(tasks);
+            _logger.LogInformation(
+                "realtime_all 冷启动全市场快照: {Rows} 行/{Total} 只, 失败 {FailedBatches} 批, 耗时 {Elapsed}s",
+                list.Count, codes.Count, failedBatches, sw.Elapsed.TotalSeconds.ToString("F1"));
+            if (list.Count < codes.Count / 2)
+            {
+                throw new TimeoutException(
+                    $"realtime_all 冷启动仅完成 {list.Count}/{codes.Count} 只, 请稍后重试");
+            }
+            // 固定按 symbol 排序返回
+            _realtimeAllCacheTime = DateTime.UtcNow;
+            return list.OrderBy(r => (string)((dynamic)r).symbol).ToList();
+        }
+        finally
+        {
+            if (gateHeld)
+            {
+                _realtimeAllGate.Release();
+            }
+        }
+    }
+
+    private int _bgRealtimePullRunning = 0;
+
+    /// <summary>后台全市场拉取 (fire-and-forget): 完成后刷新 _realtimeAllCache,
+    /// 使下一次调用的合并数据获得新鲜池外标的。失败静默 (下次再触发)。</summary>
+    private void TryStartBackgroundRealtimePull()
+    {
+        // 时段守卫 (2026-11-26 按需求): 仅 9:00-16:00 执行后台拉取,
+        // 其他时间行情不变(收盘价定格)无需持续拉取。
+        var now = DateTime.Now;
+        var m = now.Hour * 60 + now.Minute;
+        if (m < 540 || m > 960)
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _bgRealtimePullRunning, 1, 0) != 0)
+        {
+            return; // 已有后台拉取在跑
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
+                var codes = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+                var list = new List<object>();
+                const int batch = 80;
+                var batchGate = new SemaphoreSlim(50, 50);
+                var tasks = new List<Task>();
+                for (int i = 0; i < codes.Count; i += batch)
+                {
+                    var chunk = codes.Skip(i).Take(batch).ToArray();
+                    await batchGate.WaitAsync(CancellationToken.None);
+                    tasks.Add(Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var rows = await GetRealtimeAsync(chunk, CancellationToken.None);
+                            lock (list) { list.AddRange(rows); }
+                        }
+                        catch { }
+                        finally { batchGate.Release(); }
+                    }, CancellationToken.None));
+                }
+                await Task.WhenAll(tasks);
+                if (list.Count >= codes.Count / 2)
+                {
+                    _realtimeAllCache = list.OrderBy(r => (string)((dynamic)r).symbol).ToList();
+                    _realtimeAllCacheTime = DateTime.UtcNow;
+                    _logger.LogInformation(
+                        "realtime_all 后台拉取完成: {Rows} 行, 耗时见前后日志", list.Count);
+                }
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("realtime_all 后台拉取失败: {Msg}", e.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _bgRealtimePullRunning, 0);
+            }
+        });
+    }
+
+    public async Task<List<object>> GetRealtimeAsync(string[] symbols, CancellationToken ct)
+    {
+        var codes = new List<string>();
+        foreach (var s in symbols)
+        {
+            var (code, _) = ParseSymbol(s);
+            codes.Add(code);
+        }
+        var quotes = await SendAsync(c => c.GetQuoteAsync(codes.ToArray()), ct);
+        // 行情时间戳（毫秒，北京墙钟）：TSP 契约字段 quote_ts 的来源，
+        // 用于自选列表"更新时间"显示与新鲜度判定。通达信报价帧的 ServerTime
+        // 为未解析保留字段（格式不可靠），用拉取时刻代替。
+        var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        // 名称字典（标的维表，供 TSP realtime 契约的可选 name 字段）
+        Dictionary<string, string>? names = null;
+        try
+        {
+            names = new Dictionary<string, string>();
+            foreach (var x in await GetInstrumentsAsync("stock", ct))
+            {
+                var d = (dynamic)x;
+                if (d.name is string nm2)
+                {
+                    names[(string)d.symbol] = nm2;
+                }
+            }
+        }
+        catch
+        {
+            // 维表失败时 name 置空（契约允许缺失置 null）
+        }
+        var list = new List<object>();
+        for (int i = 0; i < quotes.Count && i < symbols.Length; i++)
+        {
+            string? nm2 = null;
+            names?.TryGetValue(symbols[i], out nm2);
+            list.Add(FormatRealtimeRow(symbols[i], quotes[i], nm2, ts));
+        }
+        return list;
+    }
+
+    // 流通股本字典 (2026-11-26): F10 财务接口渐进补全, 供实时换手率计算。
+    // 后台线程启动后延迟 5 分钟一次性拉全市场 F10 (~5584 x 0.15s ≈ 14 分钟),
+    // 此后 FormatRealtimeRow 命中字典计算 turnover_rate, 未命中仍为 null。
+    private readonly Dictionary<string, double> _floatShares = new();
+    private readonly object _floatSharesLock = new();
+    private int _floatSharesBootstrapped = 0;
+    private DateTime _floatSharesLastRefresh = DateTime.MinValue;
+
+    /// <summary>后台 F10 流通股本补全: 每 24 小时刷新一次 (股本随送转变动低频)。</summary>
+    private void EnsureFloatSharesAsync()
+    {
+        if (Interlocked.CompareExchange(ref _floatSharesBootstrapped, 1, 0) != 0)
+        {
+            return; // 已有补全在跑
+        }
+        if (DateTime.UtcNow - _floatSharesLastRefresh < TimeSpan.FromHours(24))
+        {
+            Interlocked.Exchange(ref _floatSharesBootstrapped, 0);
+            return;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromMinutes(5)); // 避开启动预热窗口
+                var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
+                var codes = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+                var done = 0;
+                var fetched = 0;
+                foreach (var sym in codes)
+                {
+                    try
+                    {
+                        var (code, _) = ParseSymbol(sym);
+                        var fi = await SendAsync(c => c.GetFinanceInfoAsync(code, CancellationToken.None),
+                            CancellationToken.None, timeoutSec: 15);
+                        if (fi.LiuTongGuBen > 0)
+                        {
+                            lock (_floatSharesLock)
+                            {
+                                _floatShares[sym] = fi.LiuTongGuBen;
+                            }
+                            fetched++;
+                        }
+                        done++;
+                        if (done % 500 == 0)
+                        {
+                            _logger.LogInformation(
+                                "F10 流通股本补全: {Done}/{Total} (命中 {Fetched})",
+                                done, codes.Count, fetched);
+                        }
+                    }
+                    catch
+                    {
+                        done++;
+                    }
+                }
+                _floatSharesLastRefresh = DateTime.UtcNow;
+                _logger.LogInformation(
+                    "F10 流通股本补全完成: {Fetched}/{Total} 只, 24h 后刷新",
+                    fetched, codes.Count);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("F10 流通股本补全失败: {Msg}", e.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _floatSharesBootstrapped, 0);
+            }
+        });
+    }
+
+    private double? GetFloatShares(string symbol)
+    {
+        lock (_floatSharesLock)
+        {
+            return _floatShares.TryGetValue(symbol, out var v) && v > 0 ? v : null;
+        }
+    }
+
+    // realtime 契约行构造（realtime/realtime_all/盘中缓存路径共用）
+    private object FormatRealtimeRow(string symbol, Quote q, string? nm, long ts)
+    {
+        var k = q.Kline;
+        var changePct = k.Last != 0 ? (k.Close - k.Last) / k.Last : 0;
+        var amplitude = k.Last != 0 ? (k.High - k.Low) / k.Last : 0;
+        // 换手率 (2026-11-26): 成交股数/流通股本, 小数制 (TSP 契约, fuyao 同口径)。
+        // volume 单位手 -> 股 = volume x 100; 股本未补全的标的仍为 null (不伪造)。
+        var fs = GetFloatShares(symbol);
+        var turnoverRate = fs > 0 ? Math.Round(k.Volume * 100.0 / fs.Value, 4) : (double?)null;
+        return new
+        {
+            symbol,
+            name = nm,
+            last_price = k.Close,
+            prev_close = k.Last,
+            open = k.Open,
+            high = k.High,
+            low = k.Low,
+            volume = k.Volume,
+            amount = k.Amount,
+            change_pct = Math.Round(changePct, 4),
+            change_amount = Math.Round(k.Close - k.Last, 4),
+            amplitude = Math.Round(amplitude, 4),
+            turnover_rate = turnoverRate,
+            session = (string?)null,
+            timestamp = ts,
+        };
+    }
+
+    public async Task<List<object>> GetDepth5Async(string[] symbols, CancellationToken ct)
+    {
+        var codes = symbols.Select(s => ParseSymbol(s).Item1).ToArray();
+        var quotes = await SendAsync(c => c.GetQuoteAsync(codes.ToArray()), ct);
+        // TSP depth5 契约: 数量单位手, 1 档→5 档排列, timestamp 毫秒 Unix 时间戳
+        // (YAML 源层 _normalize_depth_levels 消费 asks/bids 数组对, timestamp 备用)
+        var depthTs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        var list = new List<object>();
+        for (int i = 0; i < quotes.Count && i < symbols.Length; i++)
+        {
+            var q = quotes[i];
+            // 顺带写入盘中实时快照缓存（realtime_all 盘中复用, 见其缓存路径）
+            lock (_intradayQuotesLock)
+            {
+                _intradayQuotes[symbols[i]] = new IntradayQuoteEntry
+                {
+                    Q = q,
+                    Ts = DateTime.Now,
+                };
+            }
+            var askPairs = q.SellLevel.Levels
+                .Where(v => v.Price > 0)
+                .Select(v => new[] { v.Price, (double)v.Number }).ToArray();
+            var bidPairs = q.BuyLevel.Levels
+                .Where(v => v.Price > 0)
+                .Select(v => new[] { v.Price, (double)v.Number }).ToArray();
+            list.Add(new
+            {
+                symbol = symbols[i],
+                // YAML 源契约: asks/bids 数组对 (TSP _normalize_depth_levels 消费)
+                asks = askPairs,
+                bids = bidPairs,
+                // 插件契约形状: 分列结构 (对齐 TdxQuant get_depth_batch 输出)
+                ask_prices = askPairs.Select(v => v[0]).ToArray(),
+                ask_volumes = askPairs.Select(v => v[1]).ToArray(),
+                bid_prices = bidPairs.Select(v => v[0]).ToArray(),
+                bid_volumes = bidPairs.Select(v => v[1]).ToArray(),
+                timestamp = depthTs,
+            });
+        }
+        return list;
+    }
+
+    // ---------- minute ----------
+
+    public async Task<List<object>> GetMinuteAsync(string symbolsParam, DateTime? date,
+        DateTime? startTime, DateTime? endTime, CancellationToken ct)
+    {
+        var list = new List<object>();
+        var symbols = symbolsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var allFromCache = symbols.Length > 0;
+        foreach (var symbol in symbols)
+        {
+            var (rows, fromCache) = await GetMinuteOneAsync(symbol, date, startTime, endTime, ct);
+            list.AddRange(rows);
+            allFromCache &= fromCache;
+        }
+
+        // 修复轮顺带写盘中实时缓存(2026-11-27 修正): 整次调用只发 **1 次**批量 quote。
+        // 原实现误放在逐股循环内(每股 1 次 GetQuoteAsync ~0.4s, 10 只 = 10 次 ≈4s),
+        // 是 /api/minute 高耗时的第二根因。全部命中分钟缓存且快照 10s 内已刷新时
+        // 完全跳过——修复轮热路径零额外请求(realtime_all 也可由 depth5 轮/后台
+        // 拉取喂饱, 此处只是顺带补位)。
+        var nowCn = DateTime.Now;
+        if (symbols.Length > 0 && symbols.Length <= 100 &&
+            nowCn.Hour * 60 + nowCn.Minute is >= 555 and <= 905 &&
+            nowCn.DayOfWeek is not DayOfWeek.Saturday and not DayOfWeek.Sunday)
+        {
+            if (!allFromCache || QuotesStale(symbols, staleSecs: 10))
+            {
+                try
+                {
+                    var quoteCodes = symbols
+                        .Select(s => ParseSymbol(s).Item1)
+                        .Distinct()
+                        .ToArray();
+                    var quotes = await SendAsync(c => c.GetQuoteAsync(quoteCodes), ct, timeoutSec: 20);
+                    var nowTs = DateTime.Now;
+                    for (int qi = 0; qi < quotes.Count && qi < symbols.Length; qi++)
+                    {
+                        lock (_intradayQuotesLock)
+                        {
+                            _intradayQuotes[symbols[qi].Trim()] = new IntradayQuoteEntry
+                            {
+                                Q = quotes[qi],
+                                Ts = nowTs,
+                            };
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    _logger.LogDebug("修复轮顺带实时缓存写入失败(忽略): {Msg}", e.Message);
+                }
+            }
+        }
+        return list;
+    }
+
+    /// <summary>指定股票的盘中 quote 快照是否缺失或已超过 staleSecs 秒未刷新</summary>
+    private bool QuotesStale(string[] symbols, int staleSecs)
+    {
+        var cutoff = DateTime.Now.AddSeconds(-staleSecs);
+        lock (_intradayQuotesLock)
+        {
+            foreach (var s in symbols)
+            {
+                if (!_intradayQuotes.TryGetValue(s.Trim(), out var e) || e.Ts < cutoff)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ---------- 常驻全市场快照扫描 ----------
+    private DateTime? _postCloseBackfillDay;
+    private int _sweepStarted;
+
+    /// <summary>
+    /// 常驻扫描循环: 盘中(9:15-15:05)每 SweepIntervalMs(默认 2s)起一轮全市场
+    /// 批量 quote(80 股/批 × 68 批 × 并发 SweepParallelism=34 ≈ 0.7-2s/轮),
+    /// 快照喂分钟聚合器 + _intradayQuotes(realtime_all 组装源, 顺带取代修复轮
+    /// 逐调用 piggyback——QuotesStale 守卫下 piggyback 自动跳过)。
+    /// 收盘后 16:05 触发一次性当日全市场分时图回填(幂等)。
+    /// </summary>
+    private void StartIntradaySweepLoop()
+    {
+        if (Interlocked.Exchange(ref _sweepStarted, 1) != 0)
+        {
+            return;
+        }
+        _ = Task.Run(async () =>
+        {
+            _logger.LogInformation("全市场快照扫描循环启动: 间隔 {Ms}ms, 并发 {P}",
+                SweepIntervalMs, SweepParallelism);
+            while (true)
+            {
+                try
+                {
+                    var now = DateTime.Now;
+                    var m = now.Hour * 60 + now.Minute;
+                    var weekday = now.DayOfWeek is >= DayOfWeek.Monday and <= DayOfWeek.Friday;
+                    if (!weekday || m < 555 || m > 905)
+                    {
+                        // 收盘后 16:05-18:30 触发一次性当日分时图回填
+                        if (weekday && m is >= 966 and <= 1110 && _postCloseBackfillDay != now.Date)
+                        {
+                            var ok = await PostCloseBackfillAsync(CancellationToken.None);
+                            if (ok)
+                            {
+                                _postCloseBackfillDay = now.Date;
+                            }
+                            else
+                            {
+                                _postCloseBackfillDay = null; // 下个 30s tick 重试
+                            }
+                        }
+                        await Task.Delay(30_000);
+                        continue;
+                    }
+                    var t0 = DateTime.Now;
+                    var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
+                    var codes = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+                    var chunks = new List<string[]>();
+                    for (int i = 0; i < codes.Count; i += 80)
+                    {
+                        chunks.Add(codes.Skip(i).Take(80).ToArray());
+                    }
+                    var gate = new SemaphoreSlim(SweepParallelism, SweepParallelism);
+                    var tasks = chunks.Select(chunk => Task.Run(async () =>
+                    {
+                        await gate.WaitAsync(CancellationToken.None);
+                        try
+                        {
+                            var bare = new string[chunk.Length];
+                            for (int i = 0; i < chunk.Length; i++)
+                            {
+                                bare[i] = ParseSymbol(chunk[i]).Item1;
+                            }
+                            var quotes = await SendAsync(
+                                c => c.GetQuoteAsync(bare), CancellationToken.None, timeoutSec: 10);
+                            var ts = DateTime.Now;
+                            for (int i = 0; i < quotes.Count && i < chunk.Length; i++)
+                            {
+                                var q = quotes[i];
+                                if (q?.Kline == null) continue;
+                                FeedAgg(bare[i], q.Kline.Close, q.Kline.Volume, q.Kline.Amount, ts);
+                                lock (_intradayQuotesLock)
+                                {
+                                    _intradayQuotes[chunk[i].Trim()] = new IntradayQuoteEntry { Q = q, Ts = ts };
+                                }
+                            }
+                        }
+                        catch { /* 单批失败不影响整轮 */ }
+                        finally { gate.Release(); }
+                    })).ToList();
+                    await Task.WhenAll(tasks);
+                    var elapsed = (int)(DateTime.Now - t0).TotalMilliseconds;
+                    _logger.LogInformation("快照扫描一轮: {N} 批 {Rows} 股, {Ms}ms",
+                        chunks.Count, codes.Count, elapsed);
+                    var rest = SweepIntervalMs - elapsed;
+                    if (rest > 0)
+                    {
+                        await Task.Delay(rest);
+                    }
+                }
+                catch (Exception e)
+                {
+                    _logger.LogWarning("快照扫描轮失败: {Msg}", e.Message);
+                    await Task.Delay(5000);
+                }
+            }
+        });
+    }
+
+    /// <summary>
+    /// 收盘后一次性回填: 全市场当日分时图(1 请求/股, 当日不受 HistTickGate 限制,
+    /// 并发 100 ≈ 20s), 写 _minuteCache(DataDate=今日 → 收盘后 24h TTL)。
+    /// 返回是否达到半数以上成功。
+    /// </summary>
+    private async Task<bool> PostCloseBackfillAsync(CancellationToken ct)
+    {
+        try
+        {
+            var symbols = await GetInstrumentsAsync("stock", ct);
+            var list = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+            var t0 = DateTime.Now;
+            var gate = new SemaphoreSlim(100, 100);
+            var filled = 0;
+            var tasks = new List<Task>();
+            foreach (var sym in list)
+            {
+                tasks.Add(Task.Run(async () =>
+                {
+                    await gate.WaitAsync(ct);
+                    try
+                    {
+                        var (code, _) = ParseSymbol(sym);
+                        var rows = await GetMinuteForDay(sym, code, DateTime.Today, ct);
+                        if (rows.Count > 0)
+                        {
+                            lock (_minuteCacheLock)
+                            {
+                                _minuteCache[$"minute:{sym}:{DateTime.Today:yyyyMMdd}"] = new MinuteCacheEntry
+                                {
+                                    Rows = rows,
+                                    Ts = DateTime.Now,
+                                    DataDate = DateTime.Today,
+                                };
+                            }
+                            Interlocked.Increment(ref filled);
+                        }
+                    }
+                    catch { /* 单股失败不阻断 */ }
+                    finally { gate.Release(); }
+                }, ct));
+            }
+            await Task.WhenAll(tasks);
+            var ok = filled >= list.Count / 2;
+            _logger.LogInformation("盘后当日分时图回填: {Filled}/{Total} 股, 耗时 {Ms}ms, {Result}",
+                filled, list.Count, (long)(DateTime.Now - t0).TotalMilliseconds, ok ? "成功" : "未过半");
+            return ok;
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning("盘后分时图回填失败: {Msg}", e.Message);
+            return false;
+        }
+    }
+
+    // 分钟 K 缓存 (2026-11-26, 2026-11-27 修正): TSP 修复轮轮询当日窗口(/api/minute date=今日),
+    // 分笔合成单请求 0.3-0.77s——当日 TTL 必须**大于**修复轮间隔才可能命中(2.5s < 3s 曾致
+    // 100% 冷取, 这是 /api/minute 800ms 的第一根因); 历史 24h(数据不变, 补齐编排重跑秒过)。
+    private sealed class MinuteCacheEntry
+    {
+        public List<object> Rows { get; set; } = null!;
+        public DateTime Ts { get; set; }
+        public DateTime DataDate { get; set; }
+    }
+    private readonly Dictionary<string, MinuteCacheEntry> _minuteCache = new();
+    private readonly object _minuteCacheLock = new();
+    private const int MinuteCacheMax = 3000;
+    /// <summary>当日分钟缓存 TTL(ms), 默认 8s(>修复轮 3s/7.5s 间隔); env TDX_MINUTE_TODAY_TTL_MS 可调, 下限 1000</summary>
+    private static readonly int _minuteTodayTtlMs =
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_MINUTE_TODAY_TTL_MS"), out var ttlMs) && ttlMs >= 1000
+            ? ttlMs : 8000;
+
+    private static bool IsInSession()
+    {
+        var n = DateTime.Now;
+        return n.DayOfWeek is >= DayOfWeek.Monday and <= DayOfWeek.Friday
+            && n.Hour * 60 + n.Minute is >= 555 and <= 905; // 9:15-15:05
+    }
+
+    // ---------- 盘中全市场快照扫描 → 分钟线聚合器 (2026-11-27) ----------
+    //
+    // 目标: TSP 3s 修复轮拉 /api/minute?date=今日 时, 全市场数据 ≤扫描周期新鲜。
+    // 分笔翻页合成单股 0.3-0.77s(活跃股多页 +250ms 页间隔), 5400 股逐股分笔在
+    // 2s 内物理不可能; 但批量 quote(80 股/请求)一轮全市场仅 68 请求 × 0.35s /
+    // 并发 34 ≈ 0.7-2s —— 用快照流按分钟聚合分时线:
+    //   OHLC: 分钟内采样价 first/max/min/last (2-3s 采样密度, 高低近极值,
+    //         开收可能偏 1-2 tick; 盘后分时图补齐为交易所口径)
+    //   volume/amount: 当日累计值差分, 精确
+    // 盘后 16:05 一次性全市场分时图(1 请求/股, 当日无限速, ~20s)回填 24h 缓存。
+    private sealed class AggBar
+    {
+        public DateTime Minute;
+        public double Open, High, Low, Close, Volume, Amount;
+    }
+    private sealed class AggState
+    {
+        public DateTime Day;
+        public List<AggBar> Bars = new();
+        public AggBar? Cur;
+        public double LastCumVol = -1, LastCumAmt = -1;
+    }
+    private readonly Dictionary<string, AggState> _agg = new(); // key: 裸 6 位代码
+    private readonly object _aggLock = new();
+    private static readonly int SweepIntervalMs =
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_SWEEP_INTERVAL_MS"), out var si) && si >= 500 ? si : 2000;
+    private static readonly int SweepParallelism =
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_SWEEP_PARALLELISM"), out var sp) && sp >= 1 ? sp : 34;
+
+    private void FeedAgg(string code, double price, double cumVol, double cumAmt, DateTime ts)
+    {
+        lock (_aggLock)
+        {
+            if (!_agg.TryGetValue(code, out var st))
+            {
+                _agg[code] = st = new AggState();
+            }
+            if (st.Day != ts.Date) // 跨日重置
+            {
+                st.Day = ts.Date;
+                st.Bars.Clear();
+                st.Cur = null;
+                st.LastCumVol = -1;
+                st.LastCumAmt = -1;
+            }
+            if (price <= 0) return; // 停牌/异常帧
+            var minute = new DateTime(ts.Year, ts.Month, ts.Day, ts.Hour, ts.Minute, 0);
+            if (st.Cur == null || st.Cur.Minute != minute)
+            {
+                if (st.Cur != null && st.Cur.Minute < minute)
+                {
+                    st.Bars.Add(st.Cur); // 分钟翻转: 归档上一根
+                }
+                st.Cur = new AggBar
+                {
+                    Minute = minute,
+                    Open = price, High = price, Low = price, Close = price,
+                };
+            }
+            var c = st.Cur;
+            if (price > c.High) c.High = price;
+            if (price < c.Low) c.Low = price;
+            c.Close = price;
+            if (st.LastCumVol >= 0 && cumVol >= st.LastCumVol) c.Volume += cumVol - st.LastCumVol;
+            if (st.LastCumAmt >= 0 && cumAmt >= st.LastCumAmt) c.Amount += cumAmt - st.LastCumAmt;
+            st.LastCumVol = cumVol;
+            st.LastCumAmt = cumAmt;
+        }
+    }
+
+    /// <summary>聚合器分钟线快照(盘中当日路径); 该股无数据返回 null</summary>
+    private List<object>? TryGetAggRows(string symbol)
+    {
+        string code;
+        try { code = ParseSymbol(symbol).Item1; } catch { return null; }
+        lock (_aggLock)
+        {
+            if (!_agg.TryGetValue(code, out var st) || (st.Cur == null && st.Bars.Count == 0))
+            {
+                return null;
+            }
+            var list = new List<object>(st.Bars.Count + 1);
+            foreach (var b in st.Bars)
+            {
+                if (b.Volume > 0)
+                {
+                    list.Add(new
+                    {
+                        symbol,
+                        datetime = b.Minute.ToString("yyyy-MM-dd HH:mm"),
+                        open = b.Open,
+                        high = b.High,
+                        low = b.Low,
+                        close = b.Close,
+                        volume = b.Volume,
+                        amount = Math.Round(b.Amount, 2),
+                    });
+                }
+            }
+            if (st.Cur is { Volume: > 0 } cur)
+            {
+                list.Add(new
+                {
+                    symbol,
+                    datetime = cur.Minute.ToString("yyyy-MM-dd HH:mm"),
+                    open = cur.Open,
+                    high = cur.High,
+                    low = cur.Low,
+                    close = cur.Close,
+                    volume = cur.Volume,
+                    amount = Math.Round(cur.Amount, 2),
+                });
+            }
+            return list;
+        }
+    }
+
+    private async Task<(List<object> Rows, bool FromCache)> GetMinuteOneAsync(string symbol, DateTime? date,
+        DateTime? startTime, DateTime? endTime, CancellationToken ct)
+    {
+        // 缓存: 仅单日模式(date 有值且无窗口)。当日 TTL 必须**大于** TSP 修复轮轮询间隔
+        // (depth5 轮 3s / minute 轮 7.5s), 否则下一轮到达时条目必然过期、缓存永不命中——
+        // 曾因 TTL 2.5s < 3s 导致修复轮 100% 冷取(~800ms/次, 2026-11-27 修正)。
+        // 分钟 K 本身 60s 一根, 默认 8s 数据年龄无影响; env TDX_MINUTE_TODAY_TTL_MS 可调。
+        // 历史 24h(数据不变)。
+        var cacheable = date.HasValue && !startTime.HasValue && !endTime.HasValue;
+        // 盘中当日: 快照扫描聚合器优先(数据年龄 ≤ 扫描周期 ~2s, 零 RTT)——
+        // TSP 3s 修复轮直接命中, 全市场 2s 级覆盖; 聚合器无该股(停牌/扫描失败)
+        // 才回退缓存/分笔合成路径。
+        if (cacheable && date!.Value.Date == DateTime.Today && IsInSession())
+        {
+            var agg = TryGetAggRows(symbol);
+            if (agg is { Count: > 0 })
+            {
+                return (agg, true);
+            }
+        }
+        string? key = cacheable ? $"minute:{symbol}:{date:yyyyMMdd}" : null;
+        if (key != null)
+        {
+            lock (_minuteCacheLock)
+            {
+                if (_minuteCache.TryGetValue(key, out var ent))
+                {
+                    // 当日: 盘中短 TTL(聚合器为主数据源); 收盘后数据定格(分时图补齐) → 24h
+                    var ttl = ent.DataDate == DateTime.Today && IsInSession()
+                        ? TimeSpan.FromMilliseconds(_minuteTodayTtlMs)
+                        : TimeSpan.FromHours(24);
+                    if (DateTime.Now - ent.Ts < ttl)
+                    {
+                        return (ent.Rows, true);
+                    }
+                }
+            }
+        }
+        var rows = await GetMinuteOneAsyncCore(symbol, date, startTime, endTime, ct);
+        if (key != null && rows.Count > 0)
+        {
+            lock (_minuteCacheLock)
+            {
+                _minuteCache[key] = new MinuteCacheEntry
+                {
+                    Rows = rows,
+                    Ts = DateTime.Now,
+                    DataDate = date!.Value,
+                };
+                if (_minuteCache.Count > MinuteCacheMax)
+                {
+                    // 容量控制: 删除最旧 1/4
+                    var oldest = _minuteCache.OrderBy(x => x.Value.Ts)
+                        .Take(_minuteCache.Count / 4).Select(x => x.Key).ToList();
+                    foreach (var k in oldest)
+                    {
+                        _minuteCache.Remove(k);
+                    }
+                }
+            }
+        }
+        return (rows, false);
+    }
+
+    private async Task<List<object>> GetMinuteOneAsyncCore(string symbol, DateTime? date,
+        DateTime? startTime, DateTime? endTime, CancellationToken ct)
+    {
+        // 三种模式：
+        // 1) date 单日（兼容旧参数）
+        // 2) start_time/end_time 多日窗口（TSP 分钟同步透传窗口，内部逐交易日合成）
+        // 3) 都不传 = 最近交易日
+        List<DateTime> days;
+        if (startTime.HasValue || endTime.HasValue)
+        {
+            var s = (startTime ?? endTime)!.Value.Date;
+            var e = (endTime ?? startTime)!.Value.Date;
+            if (s > e)
+            {
+                (s, e) = (e, s);
+            }
+            days = await ResolveTradeDates(symbol, s, e, ct);
+            if (days.Count == 0)
+            {
+                return new List<object>();
+            }
+
+            // 历史/窗口统一走分时图接口（GetHistoryMinuteAsync, GetMinuteForDay 历史分支）:
+            // 240 条/日恒定、深度一年+（用户实测 2025-04-02 有数据）。
+            // 曾在此用 1m K 直取(7 天深度、真 OHLC), 但稀疏成交股的服务器 1m K 同样
+            // 稀疏(920160 仅 43 根) → 根数不可控、与 TSP 240 根契约冲突 → 移除。
+        }
+        else
+        {
+            var (code0, _) = ParseSymbol(symbol);
+            var lastDay = date?.Date ?? await GetLatestTradeDay(code0, ct);
+            days = new List<DateTime> { lastDay };
+        }
+
+        var (code, _) = ParseSymbol(symbol);
+        // 各交易日并行拉取，但限制并发（通达信对高频请求会返回空帧/踢线）；
+        // 单日失败降级为空数据，不让整批 502
+        using var gate = new SemaphoreSlim(3, 3);
+        var tasks = days.Select(d => GetMinuteForDaySafe(symbol, code, d, gate, ct));
+        var results = await Task.WhenAll(tasks);
+        return results.SelectMany(r => r).ToList();
+    }
+
+    // 窗口内交易日：拉窗口日 K，日 K 的日期即交易日（自动跳过节假日）
+    private async Task<List<DateTime>> ResolveTradeDates(string symbol, DateTime start, DateTime end,
+        CancellationToken ct)
+    {
+        var (code, _) = ParseSymbol(symbol);
+        var result = new List<DateTime>();
+        // 日 K 拉取失败**或空帧**（限流时服务器返回合法空响应, 2026-11-25 实测）
+        // 都退化为工作日序列（非交易日请求分笔返回空分钟线, 无害）——
+        // 此前空帧不触发退化, 窗口直接解析为空导致整批 0 行。
+        try
+        {
+            // 多拉 15 根余量覆盖节假日占位
+            var span = (int)(end - start).TotalDays + 16;
+            var k = await SendAsync(c => c.GetKlineAsync(KlineType.Day, code, 0,
+                (ushort)Math.Min(span, 800), ct), ct);
+            if (k.List.Count == 0)
+            {
+                throw new InvalidDataException("日 K 空帧（疑似限流）");
+            }
+            foreach (var bar in k.List)
+            {
+                var d = bar.Time.Date;
+                if (d >= start && d <= end)
+                {
+                    result.Add(d);
+                }
+            }
+            result.Sort();
+            if (result.Count == 0)
+            {
+                throw new InvalidDataException("窗口内无交易日（疑似空帧/数据缺失）");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(
+                "{Symbol} 窗口日 K 拉取失败/空帧({Msg}), 退化为工作日序列", symbol, e.Message);
+            // 日 K 失败退化为工作日序列（非交易日返回空分钟线，无害）
+            for (var d = start; d <= end; d = d.AddDays(1))
+            {
+                if (d.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday))
+                {
+                    result.Add(d);
+                }
+            }
+        }
+        return result;
+    }
+
+    private async Task<DateTime> GetLatestTradeDay(string code, CancellationToken ct)
+    {
+        try
+        {
+            var k = await SendAsync(c => c.GetKlineAsync(KlineType.Day, code, 0, 1, ct), ct);
+            if (k.List.Count > 0)
+            {
+                return k.List[^1].Time.Date;
+            }
+        }
+        catch
+        {
+            // 取不到日 K 时退回今天
+        }
+        return DateTime.Today;
+    }
+
+    // 1m K 翻页直取窗口（对齐 TdxQuant count 模式）。解码层 Volume 已转手、
+    // Amount 为元；返回 null = 窗口内无任何 bar（调用方回退分笔合成）。
+    private async Task<List<object>?> GetMinuteKlineWindowAsync(string symbol, string code,
+        DateTime startDate, DateTime endDate, CancellationToken ct)
+    {
+        const ushort pageSize = 800;
+        // 窗口交易日×240 + 两日余量, 封顶 8000 根（≈33 个交易日）
+        var spanDays = Math.Max(1, (endDate.Date - startDate.Date).Days);
+        var total = Math.Min(8000, Math.Max(240, (int)(spanDays * 5.0 / 7 * 240) + 480));
+        var raws = new List<Kline>();
+        ushort start = 0;
+        while (raws.Count < total)
+        {
+            var page = (ushort)Math.Min(pageSize, total - raws.Count);
+            var resp = await SendAsync(c => c.GetKlineAsync(KlineType.Minute, code, start, page, ct), ct, timeoutSec: 30);
+            if (resp.List.Count == 0)
+            {
+                break;
+            }
+            raws.InsertRange(0, resp.List); // start=0 为最新一页, 往前插
+            if (resp.List.Count < page)
+            {
+                break;
+            }
+            start += page;
+        }
+        raws.Sort((a, b) => a.Time.CompareTo(b.Time));
+        var list = new List<object>();
+        foreach (var k in raws)
+        {
+            var t = k.Time;
+            if (t.Date < startDate || t.Date > endDate)
+            {
+                continue;
+            }
+            if (k.Volume <= 0)
+            {
+                continue; // 无成交分钟, 与分笔合成口径一致
+            }
+            list.Add(new
+            {
+                symbol,
+                datetime = t.ToString("yyyy-MM-dd HH:mm"),
+                open = k.Open,
+                high = k.High,
+                low = k.Low,
+                close = k.Close,
+                volume = k.Volume,
+                amount = k.Amount,
+            });
+        }
+        return list.Count > 0 ? list : null;
+    }
+
+    // 历史分笔全局节流阀：通达信服务器对分笔历史请求有持续速率限制，
+    // 超过阈值（实测 ~10+ req/s）后返回合法空帧（批量补齐曾整批被限流）。
+    // 仅对历史日期生效；当日分笔（修复轮高频路径）不节流。
+    private static readonly SemaphoreSlim HistTickGate = new(1, 1);
+    // 历史分时/分笔节流间隔: TDX_HIST_GATE_MS 环境变量可调 (0 = 完全放开并发,
+    // 用于压测分时图接口的限流特性; 默认 150ms 防通达信分笔历史限流)。
+    private static readonly int HistTickIntervalMs =
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_HIST_GATE_MS"), out var gateMs) && gateMs >= 0
+            ? gateMs
+            : 150;
+
+    // 单日失败重试 + 降级：与 TSP 分钟修复轮并发时连接池争用会产生空帧
+    // （InvalidDataException），延迟重试一次，仍失败则记日志返回空
+    private async Task<List<object>> GetMinuteForDaySafe(string symbol, string code, DateTime day,
+        SemaphoreSlim gate, CancellationToken ct)
+    {
+        var isToday = day.Date == DateTime.Today;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                if (!isToday && HistTickIntervalMs > 0)
+                {
+                    await HistTickGate.WaitAsync(ct);
+                    try
+                    {
+                        await Task.Delay(HistTickIntervalMs, ct);
+                    }
+                    finally
+                    {
+                        HistTickGate.Release();
+                    }
+                }
+                // HistTickIntervalMs == 0: 完全放开（压测分时图限流特性用）
+                await gate.WaitAsync(ct);
+                try
+                {
+                    var rows = await GetMinuteForDay(symbol, code, day, ct);
+                    // 限流空帧防御: 服务器限流时返回"合法空帧"（无异常可捕获）。
+                    // 历史日非当日——当日必有数据（收盘后）, 空帧大概率是限流,
+                    // 延迟重试一次; 停牌股的代价是多一次空请求（可接受）。
+                    if (rows.Count == 0 && !isToday && attempt == 1)
+                    {
+                        _logger.LogWarning(
+                            "{Symbol} {Day} 分笔返回空帧（疑似限流），1.5 秒后重试",
+                            symbol, day.ToString("yyyyMMdd"));
+                        await Task.Delay(1500, ct);
+                        var retried = await GetMinuteForDay(symbol, code, day, ct);
+                        return retried;
+                    }
+                    return rows;
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception e) when (attempt == 1)
+            {
+                _logger.LogWarning("{Symbol} {Day} 分笔拉取失败，1.2 秒后重试: {Msg}",
+                    symbol, day.ToString("yyyyMMdd"), e.Message);
+                await Task.Delay(1200, ct);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("{Symbol} {Day} 分钟合成失败（重试后仍失败，跳过）: {Msg}",
+                    symbol, day.ToString("yyyyMMdd"), e.Message);
+                return new List<object>();
+            }
+        }
+    }
+
+    // 单日分笔翻页 → 1 分钟 OHLC。分笔翻页对齐 Go GetMinuteTradeAll：
+    // start 为距最新的偏移，start=0 是最新一页，start 递增往回翻，新页插到前面；
+    // 页间 250ms 防踢线。非交易日/无数据时通达信返回畸形响应，按空数据处理而非报错。
+    private async Task<List<object>> GetMinuteForDay(string symbol, string code, DateTime day,
+        CancellationToken ct)
+    {
+        var dateStr = day.ToString("yyyyMMdd");
+        var isToday = dateStr == DateTime.Today.ToString("yyyyMMdd");
+        var now = DateTime.Now;
+        var minutesOfDay = now.Hour * 60 + now.Minute;
+        // 盘中窗口: 交易日 9:15-15:05（含集合竞价与收盘）
+        var inSession = now.DayOfWeek is >= DayOfWeek.Monday and <= DayOfWeek.Friday
+            && minutesOfDay is >= 555 and <= 905;
+
+        if (isToday && inSession)
+        {
+            // 盘中当日: 分笔合成真 OHLC（GetTradeAsync 实时翻页, 分钟随成交实时出现,
+            // 盘中分时图接口的数据不完整故不用）。
+            var trades = new List<Trade>();
+            try
+            {
+                const ushort pageSize = 1800;
+                ushort start = 0;
+                while (true)
+                {
+                    var resp = await SendAsync(c => c.GetTradeAsync(code, start, pageSize, ct), ct);
+                    trades.InsertRange(0, resp.List);
+                    if (resp.List.Count < pageSize || start >= 60000)
+                    {
+                        break;
+                    }
+                    start += pageSize;
+                    await Task.Delay(250, ct);
+                }
+            }
+            catch (InvalidDataException) when (trades.Count == 0)
+            {
+                return new List<object>(); // 非交易日等场景：空分钟线
+            }
+            var klines = TradeMessage.MergeKlines(trades)
+                .Where(k => k.Volume > 0)
+                .ToList();
+            var list = new List<object>();
+            foreach (var k in klines)
+            {
+                list.Add(new
+                {
+                    symbol,
+                    datetime = k.Time.ToString("yyyy-MM-dd HH:mm"),
+                    open = k.Open,
+                    high = k.High,
+                    low = k.Low,
+                    close = k.Close,
+                    volume = k.Volume,
+                    amount = k.Amount,
+                });
+            }
+            return list;
+        }
+
+        // 其余全部走分时图接口 GetHistoryMinuteAsync（2026-11-25 按用户要求两态化）:
+        //   - 历史日期: 240 条/日恒定、深度一年+（实测 2025-04-02 有数据）;
+        //   - 当日收盘后: 分时图返回完整 240 条（盘中分笔合成的稀疏成交股仅
+        //     40-206 根, TSP 体检按 240 根判缺口且无法补齐 → 收盘后分时图补齐）。
+        // 口径说明: 分时图每分钟仅单价 Price（无高低开收）→ OHLC 同值
+        // （1 分钟粒度高低≈收盘, 通达信桌面端 1 分钟图同源）；volume=Number(手)；
+        // amount 为估算（Price×量×100, 分时图协议无成交额字段）。
+        var hResp = await SendAsync(c => c.GetHistoryMinuteAsync(dateStr, code, ct), ct);
+        var hist = new List<object>();
+        foreach (var pn in hResp.List)
+        {
+            hist.Add(new
+            {
+                symbol,
+                datetime = $"{day:yyyy-MM-dd} {pn.Time}",
+                open = pn.Price,
+                high = pn.Price,
+                low = pn.Price,
+                close = pn.Price,
+                volume = pn.Number,
+                amount = Math.Round(pn.Price * pn.Number * 100.0, 2),
+            });
+        }
+        return hist;
+    }
+
+    // ---------- financial ----------
+
+    /// <summary>
+    /// 财务数据（按 TSP 五张表契约输出：metrics/income/balance_sheet/cash_flow/shares）。
+    /// 通达信协议仅提供最新一期指标快照（无历史报告期序列，revenue_yoy 等同比字段为 null）。
+    /// </summary>
+    public async Task<List<object>> GetFinancialAsync(string[] symbols, string table,
+        CancellationToken ct)
+    {
+        var results = await SendParallelAsync(symbols, async (conn, sym, token) =>
+        {
+            var (code, _) = ParseSymbol(sym);
+            var fi = await conn.GetFinanceInfoAsync(code, token);
+            var row = FormatFinancialRow(sym, fi, table);
+            await EnrichFinancialRowAsync(row, code, table, token);
+            return new object[] { row };
+        }, ct);
+        return results;
+    }
+
+    // ---------- financial F10 库补齐 (2026-11-27) ----------
+    //
+    // 通达信 FinanceInfo 快照缺大量契约列(毛利率/同比/费用明细/借款/权益拆分/现金流
+    // 三净额等)——从 F10 财务库(cw_zyzb/cw_lyb/cw_zcfzb/cw_xjllb)最新报告期补齐。
+    // 规则: 只填 null/缺失键, 不覆盖协议已有值; period_end 用库内真实报告期(协议的
+    // UpdatedDate 是更新日近似)。库未采集该股/不可用时静默保持原样。
+
+    private static double? D(Dictionary<string, double?>? dict, string col) =>
+        dict != null && dict.TryGetValue(col, out var v) ? v : null;
+
+    private static void SetIfAbsent(Dictionary<string, object?> row, string key, double? v)
+    {
+        if (v.HasValue && (!row.ContainsKey(key) || row[key] is null))
+        {
+            row[key] = v.Value;
+        }
+    }
+
+    private async Task EnrichFinancialRowAsync(Dictionary<string, object?> row, string code,
+        string table, CancellationToken ct)
+    {
+        if (_f10Reader == null)
+        {
+            return;
+        }
+        try
+        {
+            switch (table)
+            {
+                case "metrics":
+                {
+                    var z = await _f10Reader.GetLatestAsync(code, "zyzb", ct);
+                    if (z == null) return;
+                    row["period_end"] = z.ReportDate.ToString("yyyy-MM-dd");
+                    // 契约百分比列口径: 百分点(zyzb 存储即 %值, 直接对齐)
+                    SetIfAbsent(row, "eps_diluted", D(z.Latest, "zyzb_tbmgsy"));        // 摊薄每股收益
+                    SetIfAbsent(row, "roe_diluted", D(z.Latest, "zyzb_jzzsyl"));        // 摊薄净资产收益率%
+                    SetIfAbsent(row, "gross_margin", D(z.Latest, "zyzb_xsmll"));        // 销售毛利率%
+                    SetIfAbsent(row, "revenue_yoy", D(z.Latest, "zyzb_yysrtb"));        // 营收同比%
+                    SetIfAbsent(row, "net_income_yoy", D(z.Latest, "zyzb_jlrtbzzl"));   // 净利同比%
+                    // 存货周转率 = 营业成本/平均存货(上一报告期均值, 期初无则单期)
+                    var l = await _f10Reader.GetLatestAsync(code, "lyb", ct);
+                    var zc = await _f10Reader.GetLatestAsync(code, "zcfzb", ct);
+                    var cost = D(l?.Latest, "lyb_qzyycb");
+                    var inv = D(zc?.Latest, "zcfzb_chje");
+                    var invPrev = D(zc?.PrevPeriod, "zcfzb_chje");
+                    if (cost is > 0 && inv is > 0)
+                    {
+                        var avg = invPrev is > 0 ? (inv + invPrev) / 2 : inv;
+                        SetIfAbsent(row, "inventory_turnover", Math.Round(cost.Value / avg.Value, 4));
+                    }
+                    break;
+                }
+                case "income":
+                {
+                    var l = await _f10Reader.GetLatestAsync(code, "lyb", ct);
+                    var z = await _f10Reader.GetLatestAsync(code, "zyzb", ct);
+                    if (l == null) return;
+                    row["period_end"] = l.ReportDate.ToString("yyyy-MM-dd");
+                    SetIfAbsent(row, "operating_cost", D(l.Latest, "lyb_qzyycb"));          // 其中:营业成本
+                    SetIfAbsent(row, "selling_expense", D(l.Latest, "lyb_xsfy"));
+                    SetIfAbsent(row, "admin_expense", D(l.Latest, "lyb_glfy"));
+                    SetIfAbsent(row, "rd_expense", D(l.Latest, "lyb_yffy"));
+                    SetIfAbsent(row, "financial_expense", D(l.Latest, "lyb_cwfy"));
+                    SetIfAbsent(row, "income_tax", D(l.Latest, "lyb_jsds"));
+                    SetIfAbsent(row, "net_income_attributable", D(l.Latest, "lyb_gsymgsgddjlr"));
+                    SetIfAbsent(row, "net_income_deducted", D(z?.Latest, "zyzb_kfjlr"));    // 扣非净利
+                    SetIfAbsent(row, "diluted_eps", D(z?.Latest, "zyzb_tbmgsy"));
+                    break;
+                }
+                case "balance_sheet":
+                {
+                    var zc = await _f10Reader.GetLatestAsync(code, "zcfzb", ct);
+                    if (zc == null) return;
+                    row["period_end"] = zc.ReportDate.ToString("yyyy-MM-dd");
+                    SetIfAbsent(row, "cash_and_equivalents", D(zc.Latest, "zcfzb_hbzj"));       // 货币资金
+                    SetIfAbsent(row, "goodwill", D(zc.Latest, "zcfzb_sy"));
+                    SetIfAbsent(row, "total_non_current_liabilities", D(zc.Latest, "zcfzb_fldfzhj"));
+                    SetIfAbsent(row, "short_term_borrowing", D(zc.Latest, "zcfzb_dqjk"));
+                    SetIfAbsent(row, "long_term_borrowing", D(zc.Latest, "zcfzb_cqjk"));
+                    SetIfAbsent(row, "accounts_payable", D(zc.Latest, "zcfzb_yfzk_2"));         // 负债侧应付账款
+                    SetIfAbsent(row, "equity_attributable", D(zc.Latest, "zcfzb_gsymgssyzqyhj"));
+                    SetIfAbsent(row, "minority_interest", D(zc.Latest, "zcfzb_ssgdqy"));
+                    break;
+                }
+                case "cash_flow":
+                {
+                    var x = await _f10Reader.GetLatestAsync(code, "xjllb", ct);
+                    if (x == null) return;
+                    row["period_end"] = x.ReportDate.ToString("yyyy-MM-dd");
+                    SetIfAbsent(row, "net_investing_cash_flow", D(x.Latest, "xjllb_tzhdcsdxjllje"));
+                    SetIfAbsent(row, "net_financing_cash_flow", D(x.Latest, "xjllb_czhdcsdxjllje"));
+                    SetIfAbsent(row, "capex", D(x.Latest, "xjllb_gjgdzcwxzchqtcqzczfdxj"));
+                    SetIfAbsent(row, "net_cash_change", D(x.Latest, "xjllb_wxjjxjdjwjzje"));    // 五、现金净增加额
+                    break;
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            _logger.LogDebug("financial {Table}/{Code} F10 补齐失败(忽略): {Msg}", table, code, e.Message);
+        }
+    }
+
+    // 匿名对象 → 字典(属性声明序=JSON 序), 供 EnrichFinancialRowAsync 按 null 键补齐
+    private static Dictionary<string, object?> ToDict(object anon) =>
+        anon.GetType().GetProperties()
+            .ToDictionary(p => p.Name, p => (object?)p.GetValue(anon));
+
+    private static Dictionary<string, object?> FormatFinancialRow(string symbol, FinanceInfo fi, string table)
+    {
+        // 通达信协议仅提供 UpdatedDate（最新财报的更新日期），无独立报告期/披露日。
+        // TSP 契约必需 period_end（报告期，报告期合并键），用 UpdatedDate 近似填充。
+        var periodEnd = fi.UpdatedDate > 0
+            ? $"{fi.UpdatedDate / 10000:D4}-{fi.UpdatedDate / 100 % 100:D2}-{fi.UpdatedDate % 100:D2}"
+            : null;
+        var ipoDate = fi.IpoDate > 0
+            ? $"{fi.IpoDate / 10000:D4}-{fi.IpoDate / 100 % 100:D2}-{fi.IpoDate % 100:D2}"
+            : null;
+        double SafeDiv(double a, double b) => b != 0 ? Math.Round(a / b, 4) : 0;
+        // 百分比列契约口径：百分点（12.3 表示 12.3%），与 realtime 小数制不同
+        double Pct(double a, double b) => b != 0 ? Math.Round(a / b * 100, 4) : 0;
+
+        // 公共指标（原始快照值）。canonical 列名见 docs/custom-data-source.md
+        var metricsRow = new
+        {
+            symbol,
+            period_end = periodEnd,
+            announce_date = periodEnd,
+            // TSP metrics canonical 列
+            eps_basic = SafeDiv(fi.ShuiHouLiRun, fi.ZongGuBen),               // 每股收益（累计）
+            bps = SafeDiv(fi.JingZiChan, fi.ZongGuBen),                       // 每股净资产
+            ocfps = SafeDiv(fi.JingYingXianJinLiu, fi.ZongGuBen),             // 每股经营现金流
+            roe = Pct(fi.ShuiHouLiRun, fi.JingZiChan),                        // ROE（百分点）
+            roa = Pct(fi.ShuiHouLiRun, fi.ZongZiChan),                        // ROA（百分点）
+            operating_cash_to_revenue = Pct(fi.JingYingXianJinLiu, fi.ZhuYingShouRu), // 经营现金/营收（百分点, 可推导）
+            gross_margin = (double?)null,                                     // 协议无营业成本
+            net_margin = Pct(fi.JingLiRun, fi.ZhuYingShouRu),                 // 净利率（百分点）
+            debt_to_asset_ratio = Pct(fi.LiuDongFuZhai + fi.ChangQiFuZhai, fi.ZongZiChan),
+            revenue_yoy = (double?)null,                                      // 协议无历史期
+            net_income_yoy = (double?)null,
+            // 金额补充（元）
+            net_income = fi.JingLiRun,
+            revenue = fi.ZhuYingShouRu,
+            total_assets = fi.ZongZiChan,
+            total_equity = fi.JingZiChan,
+            holder_count = fi.GuDongRenShu,
+            table = "metrics",
+        };
+
+        return table switch
+        {
+            "income" => ToDict(new
+            {
+                symbol, period_end = periodEnd, announce_date = periodEnd, table = "income",
+                revenue = fi.ZhuYingShouRu,          // 主营收入（元）
+                main_profit = fi.ZhuYingLiRun,       // 主营利润
+                operating_profit = fi.YingYeLiRun,   // 营业利润
+                total_profit = fi.LiRunZongHe,       // 利润总额
+                net_income = fi.JingLiRun,           // 净利润（canonical）
+                net_income_after_tax = fi.ShuiHouLiRun,
+                investment_income = fi.TouZiShouYi,
+                basic_eps = SafeDiv(fi.ShuiHouLiRun, fi.ZongGuBen),
+            }),
+            "balance_sheet" => ToDict(new
+            {
+                symbol, period_end = periodEnd, announce_date = periodEnd, table = "balance_sheet",
+                total_assets = fi.ZongZiChan,
+                total_current_assets = fi.LiuDongZiChan,
+                total_non_current_assets = fi.ZongZiChan - fi.LiuDongZiChan, // 可推导: 资产总计 - 流动资产
+                fixed_assets = fi.GuDingZiChan,
+                intangible_assets = fi.WuXingZiChan,
+                total_current_liabilities = fi.LiuDongFuZhai,
+                long_term_borrowing = (double?)null,
+                total_liabilities = fi.LiuDongFuZhai + fi.ChangQiFuZhai,
+                total_equity = fi.JingZiChan,
+                retained_earnings = fi.WeiFenLiRun,
+                inventory = fi.CunHuo,
+                accounts_receivable = fi.YingShouZhangKuan,
+                capital_reserve = fi.ZiBenGongJiJin,
+            }),
+            "cash_flow" => ToDict(new
+            {
+                symbol, period_end = periodEnd, announce_date = periodEnd, table = "cash_flow",
+                net_operating_cash_flow = fi.JingYingXianJinLiu,
+                net_cash_change = fi.ZongXianJinLiu,  // 通达信"总现金流"，语义近似
+            }),
+            "shares" => ToDict(new
+            {
+                symbol, period_end = periodEnd, announce_date = periodEnd,
+                ipo_date = ipoDate, table = "shares",
+                total_shares = fi.ZongGuBen,          // 股
+                float_shares = fi.LiuTongGuBen,       // 股
+                // 非流通股字段在股改后多为历史遗留值，对全流通股协议可能返回
+                // 超过总股本的垃圾值——超出总股本时置 null（契约：不启发式伪造）
+                state_share = fi.GuoJiaGu <= fi.ZongGuBen ? (double?)fi.GuoJiaGu : null,
+                sponsor_share = fi.FaQiRenFaRenGu <= fi.ZongGuBen ? (double?)fi.FaQiRenFaRenGu : null,
+                legal_person_share = fi.FaRenGu <= fi.ZongGuBen ? (double?)fi.FaRenGu : null,
+                b_share = fi.BGu <= fi.ZongGuBen ? (double?)fi.BGu : null,
+                h_share = fi.HGu <= fi.ZongGuBen ? (double?)fi.HGu : null,
+                employee_share = fi.ZhiGongGu <= fi.ZongGuBen ? (double?)fi.ZhiGongGu : null,
+                holder_count = fi.GuDongRenShu,
+            }),
+            _ => ToDict(metricsRow),
+        };
+    }
+
+    // ---------- adj_factor（可选能力）----------
+
+    /// <summary>
+    /// 除权因子：交易所公式推导单事件比值（非累积，累积链由 TSP pipeline 构建）
+    /// + 事件明细列（dividend/bonus/allot/allot_price/prev_close，每股口径）。
+    /// 数据链对齐 TdxQuant: GBBQ 事件接口(10 股口径) → 一次 count 模式日K取齐
+    /// 窗口内收盘价 → 交易所公式推导 → 涨跌停自检剔除异常因子。
+    /// </summary>
+    public async Task<List<object>> GetAdjFactorsAsync(string symbolsParam, CancellationToken ct)
+    {
+        var symbols = symbolsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var tasks = symbols.Select(async (sym, idx) =>
+        {
+            try
+            {
+                return (Idx: idx, Rows: await GetAdjFactorsOneAsync(sym, ct), Err: (string?)null);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("adj_factor {Sym} 拉取失败: {Msg}", sym, e.Message);
+                return (Idx: idx, Rows: new List<object>(), Err: e.Message);
+            }
+        });
+        var results = await Task.WhenAll(tasks);
+        return results.OrderBy(r => r.Idx).SelectMany(r => r.Rows).ToList();
+    }
+
+    /// <summary>按代码前缀给涨跌停幅度(自检容差用): 创业板/科创板 20%, 北交所 30%, 主板 10%。</summary>
+    private static double PriceLimit(string symbol)
+    {
+        var code = symbol.Split('.')[0];
+        if (code.StartsWith("300") || code.StartsWith("301") || code.StartsWith("302") ||
+            code.StartsWith("688") || code.StartsWith("689"))
+        {
+            return 0.20;
+        }
+        if (code.StartsWith("8") || code.StartsWith("4") || code.StartsWith("92"))
+        {
+            return 0.30;
+        }
+        return 0.10;
+    }
+
+    private async Task<List<object>> GetAdjFactorsOneAsync(string symbol, CancellationToken ct)
+    {
+        var (code, _) = ParseSymbol(symbol);
+        var gbbq = await SendAsync(c => c.GetGbbqAsync(code, ct), ct);
+        var events = gbbq.List
+            .Where(g => g.IsXRXD())
+            .Select(g => g.XrxD())
+            .OrderBy(x => x.Time)
+            .ToList();
+        if (events.Count == 0)
+        {
+            return new List<object>();
+        }
+
+        // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用，~10.6 年）
+        var daily = await SendAsync(c => c.GetKlineDayAllAsync(code, 2600, ct), ct, timeoutSec: 60);
+        var closes = daily.List
+            .Where(k => k.Close > 0)
+            .GroupBy(k => k.Time.Date)
+            .ToDictionary(g => g.Key, g => g.First().Close);
+
+        var limit = PriceLimit(symbol);
+        var list = new List<object>();
+        foreach (var x in events)
+        {
+            var exd = x.Time.Date;
+            // 前收盘 = 除权日前最后一个交易日的原始收盘价
+            DateTime? prevDay = null;
+            foreach (var d in closes.Keys.OrderBy(d => d))
+            {
+                if (d >= exd)
+                {
+                    break;
+                }
+                prevDay = d;
+            }
+            if (prevDay == null)
+            {
+                continue; // 日K窗口未覆盖（远古事件），跳过不伪造
+            }
+            var p = closes[prevDay.Value];
+            // 交易所除权参考价: (P*10 − Fenhong + Peigu·Peigujia) / (10 + Songzhuangu + Peigu)
+            var refPrice = x.Pre(p);
+            if (refPrice <= 0)
+            {
+                _logger.LogWarning(
+                    "adj_factor {Sym} {Exd} 参考价无法计算(P={P} D={D} S={S} AR={Ar} AP={Ap}), 跳过",
+                    symbol, exd, p, x.Fenhong, x.Songzhuangu, x.Peigu, x.Peigujia);
+                continue;
+            }
+            var factor = Math.Round(p / refPrice, 6);
+            // 涨跌停自检: 错误因子会令复权后除权日涨跌幅超出板限
+            DateTime? exDay = null;
+            foreach (var d in closes.Keys.OrderBy(d => d))
+            {
+                if (d >= exd)
+                {
+                    exDay = d;
+                    break;
+                }
+            }
+            if (exDay != null)
+            {
+                var ret = closes[exDay.Value] / (p / factor) - 1.0;
+                if (Math.Abs(ret) > limit + 0.02)
+                {
+                    _logger.LogWarning(
+                        "adj_factor 自检剔除 {Sym} {Exd}: 复权后除权日涨跌幅 {Pct:F1}% 超出涨跌停",
+                        symbol, exd, ret * 100);
+                    continue;
+                }
+            }
+            list.Add(new
+            {
+                symbol,
+                trade_date = exd.ToString("yyyy-MM-dd"),
+                ex_factor = factor,
+                // 明细列每股口径（GBBQ 为每 10 股口径 → ÷10）
+                dividend = Math.Round(x.Fenhong / 10.0, 6),
+                bonus = Math.Round(x.Songzhuangu / 10.0, 6),
+                allot = Math.Round(x.Peigu / 10.0, 6),
+                allot_price = x.Peigujia > 0 ? (double?)x.Peigujia : null,
+                prev_close = p,
+            });
+        }
+        return list;
+    }
+
+    // ---------- 分时图（价格快照序列）----------
+
+    /// <summary>
+    /// 连接池预热: 并行建立全部 PoolSize 个连接（per-slot 锁并行拨号）+ 预热标的
+    /// 维表（避免 realtime_all 首次并发批次串行抢维表 20 秒）。
+    /// </summary>
+    public async Task<object> WarmupPoolAsync(CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var tasks = Enumerable.Range(0, PoolSize)
+            .Select(async i =>
+            {
+                await GetConnAsync(i, ct);
+                return i;
+            })
+            .ToArray();
+        var done = await Task.WhenAll(tasks);
+        var sw2 = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            await GetInstrumentsAsync("stock", ct);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning("预热维表失败（下次请求重试）: {Msg}", e.Message);
+        }
+        sw.Stop();
+        return new
+        {
+            pool_size = PoolSize,
+            established = done.Distinct().Count(),
+            elapsed_ms = sw.ElapsedMilliseconds,
+            instruments_ms = sw2.ElapsedMilliseconds,
+        };
+    }
+
+    /// <summary>1 分钟 K 直取探测（对齐 TdxQuant count 模式的前期验证）。</summary>
+    public async Task<object> GetMinuteKlineProbeAsync(string symbol, int count, CancellationToken ct)
+    {
+        var (code, _) = ParseSymbol(symbol);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var k = await SendAsync(c => c.GetKlineAsync(KlineType.Minute, code, 0, (ushort)Math.Min(count, 800), ct), ct, timeoutSec: 30);
+        sw.Stop();
+        var bars = k.List
+            .OrderBy(b => b.Time)
+            .Select(b => new
+            {
+                time = b.Time.ToString("yyyy-MM-dd HH:mm"),
+                open = b.Open,
+                high = b.High,
+                low = b.Low,
+                close = b.Close,
+                volume = b.Volume,
+                amount = b.Amount,
+            })
+            .ToList();
+        var byDay = bars.GroupBy(b => b.time[..10])
+            .ToDictionary(g => g.Key, g => g.Count());
+        return new
+        {
+            requested = count,
+            returned = bars.Count,
+            elapsed_ms = sw.ElapsedMilliseconds,
+            days = byDay,
+            first = bars.FirstOrDefault(),
+            last = bars.LastOrDefault(),
+        };
+    }
+
+    public async Task<List<object>> GetMinuteChartAsync(string symbolsParam, DateTime? date,
+        CancellationToken ct)
+    {
+        var symbols = symbolsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var results = await SendParallelAsync(symbols, async (conn, sym, token) =>
+        {
+            var (code, _) = ParseSymbol(sym);
+            var day = date ?? DateTime.Today;
+            var resp = day.Date == DateTime.Today
+                ? await conn.GetMinuteAsync(sym, token)
+                : await conn.GetHistoryMinuteAsync(day.ToString("yyyyMMdd"), sym, token);
+            return resp.List.Select(pn => (object)new
+            {
+                symbol = sym,
+                time = pn.Time,
+                price = pn.Price,
+                volume = pn.Number,
+            }).ToList();
+        }, ct);
+        return results;
+    }
+
+    // ---------- 前/后复权 K 线 ----------
+
+    /// <summary>拉取股本变迁事件并转换为除权除息列表</summary>
+    private async Task<List<XrxD>> GetXrxDAsync(StConn conn, string code, CancellationToken ct)
+    {
+        var gbbq = await conn.GetGbbqAsync(code, ct);
+        return gbbq.List.Where(g => g.IsXRXD()).Select(g => g.XrxD()).ToList();
+    }
+
+    /// <summary>前复权/后复权日线（对齐通达信桌面端，四舍五入到分）</summary>
+    public async Task<List<object>> GetAdjustedKlineAsync(string symbolsParam, DateTime? start,
+        DateTime? end, bool qfq, CancellationToken ct)
+    {
+        var symbols = symbolsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var results = await SendParallelAsync(symbols, async (conn, sym, token) =>
+        {
+            var (code, _) = ParseSymbol(sym);
+            var total = start == null ? 800 : CountTradingDays(start.Value, end);
+            var raw = await conn.GetKlineDayAllAsync(code, total, token);
+            var xs = await GetXrxDAsync(conn, code, token);
+            var pre = XrxDs.Pre(xs, raw.List);
+            var fs = FactorCalculator.Factors(pre);
+            var adjusted = qfq ? FactorCalculator.ApplyQfq(raw.List, fs) : FactorCalculator.ApplyHfq(raw.List, fs);
+            var list = new List<object>();
+            foreach (var k in adjusted)
+            {
+                if (start != null && k.Time.Date < start.Value.Date) continue;
+                if (end != null && k.Time.Date > end.Value.Date) continue;
+                list.Add(new
+                {
+                    symbol = sym,
+                    date = k.Time.ToString("yyyy-MM-dd"),
+                    open = k.Open,
+                    high = k.High,
+                    low = k.Low,
+                    close = k.Close,
+                    volume = k.Volume,
+                    amount = k.Amount,
+                    fq = qfq ? "qfq" : "hfq",
+                });
+            }
+            return list;
+        }, ct);
+        return results;
+    }
+
+    // ---------- 集合竞价 / F10 ----------
+
+    public async Task<List<object>> GetCallAuctionAsync(string symbolsParam, CancellationToken ct)
+    {
+        var symbols = symbolsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var results = await SendParallelAsync(symbols, async (conn, sym, token) =>
+        {
+            var (code, _) = ParseSymbol(sym);
+            var resp = await conn.GetCallAuctionAsync(code, token);
+            return resp.List.Select(ca => (object)new
+            {
+                symbol = sym,
+                time = ca.Time.ToString("HH:mm:ss"),
+                price = ca.Price,
+                match = ca.Match,
+                unmatched = ca.Unmatched,
+                flag = ca.Flag,
+            }).ToList();
+        }, ct);
+        return results;
+    }
+
+    public async Task<object> GetCompanyAsync(string symbol, CancellationToken ct)
+    {
+        var (code, _) = ParseSymbol(symbol);
+        var categories = await SendAsync(c => c.GetCompanyCategoryAsync(code, ct), ct);
+        return new
+        {
+            symbol,
+            categories = categories.Select(c => new
+            {
+                name = c.Name,
+                filename = c.Filename,
+                start = c.Start,
+                length = c.Length,
+            }),
+            count = categories.Count,
+        };
+    }
+
+    public async Task<object> GetCompanyContentAsync(string symbol, string filename,
+        uint start, uint length, CancellationToken ct)
+    {
+        var (code, _) = ParseSymbol(symbol);
+        return new
+        {
+            symbol,
+            filename,
+            content = await SendAsync(c => c.GetCompanyContentAsync(code, filename, start, length, ct), ct),
+        };
+    }
+
+    // ---------- 板块/配置数据（zhb.zip，缓存）----------
+
+    private Dictionary<string, byte[]>? _zhbCache;
+
+    private async Task<Dictionary<string, byte[]>> ZhbAsync(CancellationToken ct)
+    {
+        if (_zhbCache != null)
+        {
+            return _zhbCache;
+        }
+        _zhbCache = await SendAsync(c => c.GetZhbFilesAsync(ct), ct, timeoutSec: 120);
+        return _zhbCache;
+    }
+
+    /// <summary>板块成分（block_*.dat 二进制 + tdxzs 回填板块指数代码）</summary>
+    public async Task<object> GetBlocksAsync(string file, CancellationToken ct)
+    {
+        var raw = await SendAsync(c => c.GetBlockFileRawAsync(file, ct), ct, timeoutSec: 60);
+        var blocks = BlockMessage.ParseBlockFile(raw);
+        var zhb = await ZhbAsync(ct);
+        var zs = ReportParser.ParseTdxZs(zhb.GetValueOrDefault(ReportFiles.TdxZs, Array.Empty<byte>()));
+        var n = ReportParser.FillBlockIndex(blocks, zs);
+        return new
+        {
+            file,
+            count = blocks.Count,
+            filled_index = n,
+            blocks = blocks.Select(b => new
+            {
+                name = b.Name,
+                index = b.Index,
+                type = b.Type,
+                codes = b.Codes,
+            }),
+        };
+    }
+
+    /// <summary>zhb.zip 配置解析：part=tdxzs/tdxbk/tdxhy/spblock/stat/stat2/xgsg/bjmore</summary>
+    /// <summary>友好名 → zhb 内实际文件名</summary>
+    private static readonly Dictionary<string, string> ZhbParts = new()
+    {
+        ["tdxzs"] = ReportFiles.TdxZs,
+        ["tdxzs3"] = ReportFiles.TdxZs3,
+        ["tdxdszs"] = ReportFiles.TdxDsZs,
+        ["tdxbk"] = ReportFiles.TdxBk,
+        ["tdxhy"] = ReportFiles.TdxHy,
+        ["spblock"] = ReportFiles.SpBlock,
+        ["stat"] = ReportFiles.TdxStat,
+        ["stat2"] = ReportFiles.TdxStat2,
+        ["xgsg"] = ReportFiles.Xgsg,
+        ["bjmore"] = ReportFiles.TdxBjMore,
+    };
+
+    public async Task<object> GetZhbPartAsync(string part, CancellationToken ct)
+    {
+        if (!ZhbParts.TryGetValue(part.ToLowerInvariant(), out var actualFile))
+        {
+            throw new ArgumentException($"未知的 zhb 配置项: {part}（可选: {string.Join("/", ZhbParts.Keys)}）");
+        }
+        var zhb = await ZhbAsync(ct);
+        byte[] bytes = zhb.GetValueOrDefault(actualFile, Array.Empty<byte>());
+        return actualFile switch
+        {
+            ReportFiles.TdxZs or ReportFiles.TdxZs3 or ReportFiles.TdxDsZs => new
+            {
+                part, count = 0,
+                items = ReportParser.ParseTdxZs(bytes).Select(z => new { z.Name, z.Code, z.Type, z.SubType, z.Ref }),
+            },
+            ReportFiles.TdxBk => new
+            {
+                part,
+                items = ReportParser.ParseTdxBk(bytes).Select(b => new { b.Short, b.Full }),
+            },
+            ReportFiles.TdxHy => new
+            {
+                part,
+                items = ReportParser.ParseTdxHy(bytes).Select(h => new { h.Market, h.Code, h.TdxHy, h.SwHy }),
+            },
+            ReportFiles.SpBlock => new
+            {
+                part,
+                items = ReportParser.ParseSpBlock(bytes).Select(b => new { b.Name, b.Codes }),
+            },
+            ReportFiles.TdxStat => new
+            {
+                part,
+                items = ReportParser.ParseTdxStat(bytes).Select(t => new { t.Market, t.Code, t.Date, t.PeTtm, t.TrendDays, t.ChangePct, t.PeStatic, t.DivYield, t.Chg5, t.Chg10, t.Chg20, t.Chg60, t.ChgYtd }),
+            },
+            ReportFiles.TdxStat2 => new
+            {
+                part,
+                items = ReportParser.ParseTdxStat2(bytes).Select(t => new { t.Market, t.Code, t.Date, t.BlockIndex, t.Amount, t.AmountPrev, t.IpoPrice, t.High52W, t.Low52W }),
+            },
+            ReportFiles.Xgsg => new
+            {
+                part,
+                items = ReportParser.ParseXgsg(bytes).Select(x => new { x.Market, x.Code, x.Date, x.IssuePrice, x.Name }),
+            },
+            ReportFiles.TdxBjMore => new
+            {
+                part,
+                items = ReportParser.ParseTdxBjMore(bytes).Select(b => new { b.Symbol, b.Name }),
+            },
+            _ => throw new ArgumentException($"未知的 zhb 配置项: {part}"),
+        };
+    }
+
+    /// <summary>原始配置文件字节（zhb 内）</summary>
+    public async Task<object> GetZhbRawAsync(string file, CancellationToken ct)
+    {
+        var zhb = await ZhbAsync(ct);
+        return new { file, exists = zhb.ContainsKey(file), size = zhb.GetValueOrDefault(file, Array.Empty<byte>()).Length };
+    }
+
+    // ---------- 扩展行情（期货/港股/外盘，7727）----------
+
+    private readonly Lazy<ExConn> _exConn = new(() =>
+    {
+        // 9 台候选 × 每台 8 秒拨号预算；整段等待放宽到 150 秒
+        var conn = ExConn.DialDefaultAsync(new ConnectionOptions
+        {
+            Redial = true,
+            TimeoutMs = 10000,
+            DialTimeoutMs = 8000,
+        }).WaitAsync(TimeSpan.FromSeconds(150)).GetAwaiter().GetResult();
+        return conn;
+    });
+
+    private ExConn Ex => _exConn.Value;
+
+    public async Task<object> GetExMarketsAsync(CancellationToken ct)
+    {
+        var markets = await Ex.GetMarketsAsync(ct);
+        return new { count = markets.Count, markets = markets.Select(m => new { m.Market, m.Category, m.Name, m.ShortName }) };
+    }
+
+    public async Task<object> GetExInstrumentsAsync(byte market, uint start, ushort count, CancellationToken ct)
+    {
+        var list = await Ex.GetInstrumentsAsync(start, count, ct);
+        var filtered = market == 0 ? list : list.Where(i => i.Market == market).ToList();
+        return new { count = filtered.Count, instruments = filtered.Select(i => new { i.Category, i.Market, i.Code, i.Name, i.Desc }) };
+    }
+
+    public async Task<object> GetExQuoteAsync(byte market, string code, CancellationToken ct) =>
+        await Ex.GetQuoteAsync(market, code, ct);
+
+    public async Task<object> GetExBarsAsync(byte category, byte market, string code,
+        ushort start, ushort count, CancellationToken ct) =>
+        await Ex.GetBarsAsync(category, market, code, start, count, ct);
+
+    public async Task<object> GetExMinuteAsync(byte market, string code, CancellationToken ct) =>
+        await Ex.GetMinuteAsync(market, code, ct);
+
+    public async Task<object> GetExTradeAsync(byte market, string code, CancellationToken ct) =>
+        await Ex.GetTradeAsync(market, code, 0, 1800, ct);
+
+    /// <summary>解析 "600000.SH" → (600000, Exchange)</summary>
+    private static (string Code, Exchange Exchange) ParseSymbol(string symbol)
+    {
+        var parts = symbol.Split('.');
+        if (parts.Length == 2)
+        {
+            var ex = parts[1].ToUpperInvariant() switch
+            {
+                "SH" => Exchange.SH,
+                "SZ" => Exchange.SZ,
+                "BJ" => Exchange.BJ,
+                _ => throw new FormatException($"不支持的市场: {parts[1]}"),
+            };
+            return (parts[0], ex);
+        }
+        // 无后缀：自动识别
+        var i = Market.ParseInstrument(symbol);
+        return (i.Code, i.Exchange);
+    }
+
+    public void Dispose()
+    {
+        foreach (var conn in _pool)
+        {
+            conn?.Dispose();
+        }
+        foreach (var g in _gates)
+        {
+            g.Dispose();
+        }
+        foreach (var g in _initGates)
+        {
+            g.Dispose();
+        }
+    }
+}
