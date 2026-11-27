@@ -99,8 +99,11 @@ public static class F10Endpoints
                     var db = scope.ServiceProvider.GetRequiredService<F10DbContext>();
                     var cnt = await db.Database.SqlQuery<long>($"SELECT COUNT(*) AS `Value` FROM cw_zyzb")
                         .FirstAsync(ct);
+                    var syms = await db.Database.SqlQuery<long>(
+                            $"SELECT COUNT(DISTINCT symbol) AS `Value` FROM cw_zyzb")
+                        .FirstAsync(ct);
                     var latest = await db.ZyZb.MaxAsync(x => (DateOnly?)x.ReportDate, ct);
-                    coverage = new { symbols_in_db = cnt, latest_report_date = latest };
+                    coverage = new { rows_in_db = cnt, symbols_in_db = syms, latest_report_date = latest };
                 }
                 catch (Exception e)
                 {
@@ -119,7 +122,10 @@ public static class F10Endpoints
                 last_scan_end = state.LastScanEnd,
                 last_daily_scan = state.LastDailyScan,
                 last_error = state.LastError,
-                counters = state.Snapshot(),
+                // ValueTuple 字段不被 System.Text.Json 序列化 → 必须转匿名对象
+                counters = state.Snapshot() is var s
+                    ? new { total = s.total, scanned = s.scanned, updated = s.updated, errors = s.errors }
+                    : null,
                 coverage,
             }));
         });

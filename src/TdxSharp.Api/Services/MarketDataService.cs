@@ -1201,7 +1201,7 @@ public class MarketDataService : IDisposable
                     list.Add(new
                     {
                         symbol,
-                        datetime = b.Minute.ToString("yyyy-MM-dd HH:mm"),
+                        datetime = b.Minute.ToString("yyyy-MM-dd HH:mm:ss"),
                         open = b.Open,
                         high = b.High,
                         low = b.Low,
@@ -1216,7 +1216,7 @@ public class MarketDataService : IDisposable
                 list.Add(new
                 {
                     symbol,
-                    datetime = cur.Minute.ToString("yyyy-MM-dd HH:mm"),
+                    datetime = cur.Minute.ToString("yyyy-MM-dd HH:mm:ss"),
                     open = cur.Open,
                     high = cur.High,
                     low = cur.Low,
@@ -1448,7 +1448,7 @@ public class MarketDataService : IDisposable
             list.Add(new
             {
                 symbol,
-                datetime = t.ToString("yyyy-MM-dd HH:mm"),
+                datetime = t.ToString("yyyy-MM-dd HH:mm:ss"),
                 open = k.Open,
                 high = k.High,
                 low = k.Low,
@@ -1584,7 +1584,7 @@ public class MarketDataService : IDisposable
                 list.Add(new
                 {
                     symbol,
-                    datetime = k.Time.ToString("yyyy-MM-dd HH:mm"),
+                    datetime = k.Time.ToString("yyyy-MM-dd HH:mm:ss"),
                     open = k.Open,
                     high = k.High,
                     low = k.Low,
@@ -1600,7 +1600,10 @@ public class MarketDataService : IDisposable
         //   - 历史日期: 240 条/日恒定、深度一年+（实测 2025-04-02 有数据）;
         //   - 当日收盘后: 分时图返回完整 240 条（盘中分笔合成的稀疏成交股仅
         //     40-206 根, TSP 体检按 240 根判缺口且无法补齐 → 收盘后分时图补齐）。
-        // 口径说明: 分时图每分钟仅单价 Price（无高低开收）→ OHLC 同值
+        // 上游 TSP custom provider 日期解析为"自动推断命中即返回"缺陷版:
+// 无秒格式会被 polars 自动推断全 null 吞掉 → 分钟 datetime 统一输出带秒,
+// 新(择优)旧(命中即返回)解析器均兼容
+// 口径说明: 分时图每分钟仅单价 Price（无高低开收）→ OHLC 同值
         // （1 分钟粒度高低≈收盘, 通达信桌面端 1 分钟图同源）；volume=Number(手)；
         // amount 为估算（Price×量×100, 分时图协议无成交额字段）。
         var hResp = await SendAsync(c => c.GetHistoryMinuteAsync(dateStr, code, ct), ct);
@@ -1610,7 +1613,7 @@ public class MarketDataService : IDisposable
             hist.Add(new
             {
                 symbol,
-                datetime = $"{day:yyyy-MM-dd} {pn.Time}",
+                datetime = $"{day:yyyy-MM-dd} {pn.Time}:00",
                 open = pn.Price,
                 high = pn.Price,
                 low = pn.Price,
@@ -2027,7 +2030,7 @@ public class MarketDataService : IDisposable
             .OrderBy(b => b.Time)
             .Select(b => new
             {
-                time = b.Time.ToString("yyyy-MM-dd HH:mm"),
+                time = b.Time.ToString("yyyy-MM-dd HH:mm:ss"),
                 open = b.Open,
                 high = b.High,
                 low = b.Low,

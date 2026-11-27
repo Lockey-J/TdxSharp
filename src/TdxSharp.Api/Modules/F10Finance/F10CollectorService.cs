@@ -110,7 +110,18 @@ public sealed class F10CollectorService(
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var summary = new F10ScanSummary { Reason = reason, Force = force };
 
-            var codes = await symbols.GetSymbolsAsync(ct);
+            // 清单获取加超时防护: 服务重启预热窗口内触发扫描可能撞上维表构建竞态
+            // 而无限等待 → 超时抛出走 finally 释放 _scanLock, 状态可见可重试
+            List<string> codes;
+            try
+            {
+                codes = await symbols.GetSymbolsAsync(ct).WaitAsync(TimeSpan.FromSeconds(120), ct);
+            }
+            catch (TimeoutException)
+            {
+                state.LastError = "获取股票清单超时(120s, 服务刚重启请稍后重试)";
+                throw new TimeoutException("F10 扫描: 获取股票清单超时(120s)");
+            }
             summary.Universe = codes.Count;
             state.SetTotal(codes.Count);
             if (codes.Count == 0)
