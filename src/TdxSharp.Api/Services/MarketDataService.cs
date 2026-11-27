@@ -2355,98 +2355,135 @@ public class MarketDataService : IDisposable
     private async Task<List<object>> GetAdjFactorsOneAsync(string symbol, DateTime? start,
         DateTime? end, CancellationToken ct)
     {
-        var (code, _) = ParseSymbol(symbol);
-        var gbbq = await SendAsync(c => c.GetGbbqAsync(code, ct), ct);
-        var events = gbbq.List
-            .Where(g => g.IsXRXD())
-            .Select(g => g.XrxD())
-            .Where(x => !start.HasValue || x.Time.Date >= start.Value.Date)
-            .Where(x => !end.HasValue || x.Time.Date <= end.Value.Date)
-            .OrderBy(x => x.Time)
-            .ToList();
-        if (events.Count == 0)
-        {
-            // 契约: 供应商能确认整区间无事件时, 可返回一行 no_events(date/ratio 留空)
-            // (TSP normalizer 对 trade_date/ex_factor 为 null 的行会自动丢弃, 不影响落库)
-            return new List<object>
-            {
-                new { symbol, trade_date = (string?)null, ex_factor = (double?)null, event_status = "no_events" },
-            };
-        }
-
-        // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用，~10.6 年）
-        var daily = await SendAsync(c => c.GetKlineDayAllAsync(code, 2600, ct), ct, timeoutSec: 60);
-        var closes = daily.List
-            .Where(k => k.Close > 0)
-            .GroupBy(k => k.Time.Date)
-            .ToDictionary(g => g.Key, g => g.First().Close);
-
-        var limit = PriceLimit(symbol);
-        var list = new List<object>();
-        foreach (var x in events)
-        {
-            var exd = x.Time.Date;
-            // 前收盘 = 除权日前最后一个交易日的原始收盘价
-            DateTime? prevDay = null;
-            foreach (var d in closes.Keys.OrderBy(d => d))
-            {
-                if (d >= exd)
-                {
-                    break;
-                }
-                prevDay = d;
-            }
-            if (prevDay == null)
-            {
-                continue; // 日K窗口未覆盖（远古事件），跳过不伪造
-            }
-            var p = closes[prevDay.Value];
-            // 交易所除权参考价: (P*10 − Fenhong + Peigu·Peigujia) / (10 + Songzhuangu + Peigu)
-            var refPrice = x.Pre(p);
-            if (refPrice <= 0)
-            {
-                _logger.LogWarning(
-                    "adj_factor {Sym} {Exd} 参考价无法计算(P={P} D={D} S={S} AR={Ar} AP={Ap}), 跳过",
-                    symbol, exd, p, x.Fenhong, x.Songzhuangu, x.Peigu, x.Peigujia);
-                continue;
-            }
-            var factor = Math.Round(p / refPrice, 6);
-            // 涨跌停自检: 错误因子会令复权后除权日涨跌幅超出板限
-            DateTime? exDay = null;
-            foreach (var d in closes.Keys.OrderBy(d => d))
-            {
-                if (d >= exd)
-                {
-                    exDay = d;
-                    break;
-                }
-            }
-            if (exDay != null)
-            {
-                var ret = closes[exDay.Value] / (p / factor) - 1.0;
-                if (Math.Abs(ret) > limit + 0.02)
-                {
-                    _logger.LogWarning(
-                        "adj_factor 自检剔除 {Sym} {Exd}: 复权后除权日涨跌幅 {Pct:F1}% 超出涨跌停",
-                        symbol, exd, ret * 100);
-                    continue;
-                }
-            }
-            // 契约行: symbol / trade_date(北京时间 YYYY-MM-DD) / ex_factor / event_status
-            list.Add(new
+        var allEvents = await GetAdjEventsCachedAsync(symbol, ct);
+        // 区间过滤(契约: 每次请求完整返回所给区间内的事件)
+        var rows = allEvents
+            .Where(e => (!start.HasValue || e.Day >= start.Value.Date) &&
+                        (!end.HasValue || e.Day <= end.Value.Date))
+            .Select(e => (object)new
             {
                 symbol,
-                trade_date = exd.ToString("yyyy-MM-dd"),
-                ex_factor = factor,
+                trade_date = e.Day.ToString("yyyy-MM-dd"),
+                ex_factor = e.Ratio,
                 event_status = "event",
-            });
-        }
-        if (list.Count == 0)
+            })
+            .ToList();
+        if (rows.Count == 0)
         {
-            // 全部事件被日K窗口/自检剔除 → no_events 占位(避免空数组被记为缺少来源证据)
-            list.Add(new { symbol, trade_date = (string?)null, ex_factor = (double?)null, event_status = "no_events" });
+            // 供应商能确认该区间无事件(或全部被自检剔除) → no_events 占位,
+            // 永不返回空数组(空数组 = 缺少来源证据)
+            rows.Add(new { symbol, trade_date = (string?)null, ex_factor = (double?)null, event_status = "no_events" });
         }
-        return list;
+        return rows;
+    }
+
+    // adj_factor 事件缓存: 除权事件静态不变(仅新事件追加), GBBQ + 10 年日K 拉取约 1 秒,
+    // 缓存后重复请求毫秒级(TSP 同步按 batch 20 股滚动请求, 命中率高)
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<
+        string, Lazy<Task<(DateTime Time, List<AdjEvent> Events)>>> _adjCache = new();
+    private static readonly TimeSpan AdjCacheTtl = TimeSpan.FromHours(6);
+
+    private sealed record AdjEvent(DateTime Day, double Ratio);
+
+    private async Task<List<AdjEvent>> GetAdjEventsCachedAsync(string symbol, CancellationToken ct)
+    {
+        while (true)
+        {
+            var lazy = _adjCache.GetOrAdd(symbol,
+                _ => new Lazy<Task<(DateTime, List<AdjEvent>)>>(() => FetchAdjEventsAsync(symbol)));
+            var (time, events) = await lazy.Value;
+            if (DateTime.UtcNow - time < AdjCacheTtl)
+            {
+                return events;
+            }
+            // 过期: 移除重建(下一次 GetOrAdd 重新拉取)
+            _adjCache.TryRemove(symbol, out _);
+        }
+    }
+
+    private async Task<(DateTime Time, List<AdjEvent> Events)> FetchAdjEventsAsync(string symbol)
+    {
+        try
+        {
+            var (code, _) = ParseSymbol(symbol);
+            var gbbq = await SendAsync(c => c.GetGbbqAsync(code, CancellationToken.None), CancellationToken.None);
+            var events = gbbq.List
+                .Where(g => g.IsXRXD())
+                .Select(g => g.XrxD())
+                .OrderBy(x => x.Time)
+                .ToList();
+            var list = new List<AdjEvent>();
+            if (events.Count > 0)
+            {
+                // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用，~10.6 年）
+                var daily = await SendAsync(c => c.GetKlineDayAllAsync(code, 2600, CancellationToken.None),
+                    CancellationToken.None, timeoutSec: 60);
+                var closes = daily.List
+                    .Where(k => k.Close > 0)
+                    .GroupBy(k => k.Time.Date)
+                    .ToDictionary(g => g.Key, g => g.First().Close);
+
+                var limit = PriceLimit(symbol);
+                foreach (var x in events)
+                {
+                    var exd = x.Time.Date;
+                    // 前收盘 = 除权日前最后一个交易日的原始收盘价
+                    DateTime? prevDay = null;
+                    foreach (var d in closes.Keys.OrderBy(d => d))
+                    {
+                        if (d >= exd)
+                        {
+                            break;
+                        }
+                        prevDay = d;
+                    }
+                    if (prevDay == null)
+                    {
+                        continue; // 日K窗口未覆盖（远古事件），跳过不伪造
+                    }
+                    var p = closes[prevDay.Value];
+                    // 交易所除权参考价: (P*10 − Fenhong + Peigu·Peigujia) / (10 + Songzhuangu + Peigu)
+                    var refPrice = x.Pre(p);
+                    if (refPrice <= 0)
+                    {
+                        _logger.LogWarning(
+                            "adj_factor {Sym} {Exd} 参考价无法计算(P={P} D={D} S={S} AR={Ar} AP={Ap}), 跳过",
+                            symbol, exd, p, x.Fenhong, x.Songzhuangu, x.Peigu, x.Peigujia);
+                        continue;
+                    }
+                    var factor = Math.Round(p / refPrice, 6);
+                    // 涨跌停自检: 错误因子会令复权后除权日涨跌幅超出板限
+                    DateTime? exDay = null;
+                    foreach (var d in closes.Keys.OrderBy(d => d))
+                    {
+                        if (d >= exd)
+                        {
+                            exDay = d;
+                            break;
+                        }
+                    }
+                    if (exDay != null)
+                    {
+                        var ret = closes[exDay.Value] / (p / factor) - 1.0;
+                        if (Math.Abs(ret) > limit + 0.02)
+                        {
+                            _logger.LogWarning(
+                                "adj_factor 自检剔除 {Sym} {Exd}: 复权后除权日涨跌幅 {Pct:F1}% 超出涨跌停",
+                                symbol, exd, ret * 100);
+                            continue;
+                        }
+                    }
+                    list.Add(new AdjEvent(exd, factor));
+                }
+            }
+            return (DateTime.UtcNow, list);
+        }
+        catch (Exception e)
+        {
+            // 失败短缓存 5 分钟(近似立即过期), 避免反复打失败请求又不至于长时间拿不到数据
+            _logger.LogWarning("adj_factor {Sym} 拉取失败(5 分钟后重试): {Msg}", symbol, e.Message);
+            return (DateTime.UtcNow - AdjCacheTtl + TimeSpan.FromMinutes(5), new List<AdjEvent>());
+        }
     }
 
     // ---------- 分时图（价格快照序列）----------
