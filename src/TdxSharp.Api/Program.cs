@@ -206,7 +206,8 @@ app.MapGet("/", () => Results.Text("""
         const r = await fetch(url, { method });
         const ms = Math.round(performance.now() - t0);
         const j = await r.json();
-        const ok = j.ok === true && r.status === 200;
+        // tickflow 兼容路由(/v1/*)按 SDK 契约无 ok 字段, 此时以 HTTP 200 为准
+        const ok = r.status === 200 && (j.ok === undefined ? true : j.ok === true);
         const n = Array.isArray(j.data) ? `（${j.data.length} 条）` : "";
         meta.innerHTML = `${ok ? '<span class="ok">✔ 成功</span>' : '<span class="bad">✘ 失败</span>'}
           ${n} 耗时 ${ms}ms <code style="font-size:11px">${url}</code>`;
@@ -325,6 +326,7 @@ app.MapGet("/v1/exchanges/{exchange}/instruments",
         }
         var data = allNode!.AsArray()
             .Where(n => n is not null && (string?)n["exchange"] == exchange)
+            .Select(n => n!)
             .Select(n => new
             {
                 symbol = (string?)n["symbol"],           // 已是 601666.SH 形态
