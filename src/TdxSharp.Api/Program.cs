@@ -220,9 +220,9 @@ app.MapGet("/", () => Results.Text("""
       {group:"调试", name:"1m 原始K debug/kline1m", desc:"协议 1 分钟 K 原始数据", path:"/api/debug/kline1m",
        params:[{key:"symbol",label:"代码",val:"600519.SH"},
                {key:"count",label:"数量(可选)",type:"number",val:""}]},
-      {group:"调试", name:"编码探测 debug/codepage", desc:"代码表原文编码诊断", path:"/api/debug/codepage",
+      {group:"调试", name:"编码探测 debug/codepage", desc:"代码表原文编码诊断（start=行偏移, SZ 全表约 5 万行）", path:"/api/debug/codepage",
        params:[{key:"exchange",label:"市场(0=SZ,1=SH)",type:"number",val:"1"},
-               {key:"start",label:"起始",type:"number",val:"600000"}]},
+               {key:"start",label:"起始偏移",type:"number",val:"0"}]},
       {group:"调试", name:"健康检查 healthz", desc:"存活探针", path:"/healthz", params:[]},
     ];
 
@@ -459,12 +459,18 @@ app.MapGet("/api/realtime", async (string symbols, MarketDataService svc, Cancel
 });
 
 // DEBUG: 单页代码表诊断（临时）
-app.MapGet("/api/debug/codepage", async (byte exchange, ushort start, MarketDataService svc, CancellationToken ct) =>
+app.MapGet("/api/debug/codepage", async (byte exchange, int start, MarketDataService svc, CancellationToken ct) =>
 {
     var sw = System.Diagnostics.Stopwatch.StartNew();
     try
     {
-        var resp = await svc.DebugCodePageAsync((Exchange)exchange, start, ct);
+        // start 为 6 位代码数值(如 600000), int 承载; ushort 上限 65535 会让 ASP.NET
+        // 绑定直接 400 空 body(fetch().json() 报 Unexpected end of JSON input)
+        if (start < 0 || start > ushort.MaxValue)
+        {
+            return Results.Json(WrapError($"start 超出代码表范围(0~65535 之外的起始请改用 debug/codepage 的 code 模式): {start}"), statusCode: 400);
+        }
+        var resp = await svc.DebugCodePageAsync((Exchange)exchange, (ushort)start, ct);
         sw.Stop();
         return Results.Ok(new { ok = true, ms = sw.ElapsedMilliseconds, count = resp.Count, first = resp.List.FirstOrDefault()?.Symbol });
     }
@@ -563,8 +569,10 @@ app.MapGet("/api/debug/histtrade", async (string code, string date, MarketDataSe
 {
     try
     {
+        // 协议 Frame 要求 yyyyMMdd 纯数字; 测试页习惯传 2026-11-27, 这里规范化
+        var compact = date.Replace("-", "").Replace("/", "");
         var i = TdxSharp.Protocol.Market.ParseInstrument(code);
-        var f = TdxSharp.Protocol.Models.HistoryTradeMessage.Frame(date, code, 0, 10);
+        var f = TdxSharp.Protocol.Models.HistoryTradeMessage.Frame(compact, code, 0, 10);
         var raw = await svc.DebugSendAsync(f, ct);
         var resp = (TdxSharp.Protocol.Response?)raw;
         var data = resp?.Data ?? Array.Empty<byte>();

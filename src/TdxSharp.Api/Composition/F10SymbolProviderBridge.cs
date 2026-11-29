@@ -16,8 +16,12 @@ public sealed class MarketDataF10SymbolProvider(MarketDataService svc) : IF10Sym
         var codes = new List<string>(list.Count);
         foreach (var o in list)
         {
-            // instruments 为匿名对象 { symbol = "600519.SH", code = "600519", ... }
-            var code = o?.GetType().GetProperty("code")?.GetValue(o) as string;
+            // 维表行已是 Dictionary<string,object?> 形态(携 ext); 反射路径兼容旧匿名对象
+            string? code = o switch
+            {
+                Dictionary<string, object?> d when d.TryGetValue("code", out var v) => v as string,
+                _ => o?.GetType().GetProperty("code")?.GetValue(o) as string,
+            };
             if (!string.IsNullOrEmpty(code) && code.Length == 6 && code.All(char.IsAsciiDigit))
                 codes.Add(code);
         }
