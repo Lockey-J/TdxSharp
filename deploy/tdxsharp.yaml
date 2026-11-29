@@ -118,6 +118,15 @@ datasets:
   # 契约: 请求自动注入 table（shares 额外 latest），batch 切分 symbols
   # tdxapi 行字段名与 TSP canonical 全量对齐（2026-11-27 补齐 30 项缺失映射）
   # 百分比列口径为百分点（12.3 表示 12.3%）; 金额单位元
+  instruments:
+    url: http://192.168.0.22:8090/api/instruments
+    method: GET
+    timeout: 120.0
+    response_path: data
+    params:
+      asset_type: stock
+    # 行结构原样透传(symbol/name/code/exchange/region/type + ext 子字典),
+    # 与 TSP _flatten_instruments 期望一致, 无需 field_map
   financial:
     url: http://192.168.0.22:8090/api/financial
     method: GET
