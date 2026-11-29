@@ -1,0 +1,189 @@
+# TdxSharp.Api 部署指南
+
+目标环境：Linux x64（Debian/Ubuntu 实测），自包含发布，目标机**无需安装 .NET SDK/运行时**。
+
+部署形态：`/srv/tdxsharp-api` + systemd 服务 `tdxsharp-api`，API 监听 8090。
+
+---
+
+## 1. 构建发布（开发机，Windows/Linux 均可）
+
+```bash
+cd TdxSharp
+dotnet publish src/TdxSharp.Api/TdxSharp.Api.csproj \
+  -c Release -r linux-x64 --self-contained true -o publish_linux
+```
+
+打包传输：
+
+```bash
+tar czf tdxsharp_deploy.tar.gz -C . publish_linux
+scp tdxsharp_deploy.tar.gz root@<服务器>:/tmp/
+```
+
+## 2. MariaDB 安装（F10 财务库）
+
+二选一。推荐 Docker 方式（隔离、升级方便）。
+
+### 方式 A：Docker 容器（当前生产采用）
+
+```bash
+docker run -d --name tdx-mariadb \
+  -p 3307:3306 \
+  -e MARIADB_ROOT_PASSWORD=<root密码> \
+  -v /srv/mariadb-data:/var/lib/mysql \
+  --restart unless-stopped \
+  mariadb:11
+```
+
+- 宿主机端口映射 `3307 → 容器内 3306`
+- 数据落盘 `/srv/mariadb-data`，容器重建不丢数据
+
+### 方式 B：宿主机原生安装（Debian/Ubuntu）
+
+```bash
+apt update && apt install -y mariadb-server
+systemctl enable --now mariadb
+mysql_secure_installation   # 设置 root 密码等
+```
+
+原生安装默认监听 3306；如需与文档端口一致，在 `/etc/mysql/mariadb.conf.d/50-server.cnf` 中把 `port` 改为 `3307` 后 `systemctl restart mariadb`。
+
+### 建库建表
+
+```bash
+mysql -h127.0.0.1 -P3307 -uroot -p<root密码>
+```
+
+```sql
+CREATE DATABASE IF NOT EXISTS cw_f10 DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_general_ci;
+```
+
+数据表（`cw_zyzb`/`cw_zcfzb`/`cw_lyb`/`cw_xjllb`/`cw_gbjg`/`cw_field_dict`）的完整建表 SQL 见 [F10_FINANCE.md](F10_FINANCE.md) 附录。表结构由 EF Core 实体（`Modules/F10Finance/Storage/Entities/*.cs`）定义。
+
+首次无表时的初始化方式（任选其一）：
+
+1. 手动执行 F10_FINANCE.md 附录中的建表 SQL；
+2. 在开发机写一个一次性脚本调用 `F10DbContext.Database.EnsureCreated()` 建表。
+
+首次灌数据：服务启动后 `POST /api/f10/collect-all`（后台约 2 小时跑完全市场 5 表）。
+
+## 3. 发布目录与配置
+
+```bash
+mkdir -p /srv/tdxsharp-api
+tar xzf /tmp/tdxsharp_deploy.tar.gz -C /tmp
+cp -r /tmp/publish/* /srv/tdxsharp-api/
+```
+
+写入配置 `nano /srv/tdxsharp-api/appsettings.json`：
+
+```json
+{
+  "Logging": { "LogLevel": { "Default": "Information", "Microsoft.AspNetCore": "Warning" } },
+  "AllowedHosts": "*",
+  "F10Finance": {
+    "Enabled": true,
+    "TqlexBaseUrl": "http://static.tdx.com.cn:7615",
+    "ConnStr": "Server=127.0.0.1;Port=3307;Database=cw_f10;User=root;Password=<root密码>;CharSet=utf8mb4",
+    "Parallelism": 4,
+    "DailyScanTime": "21:00"
+  }
+}
+```
+
+> 首次部署在这一步注入 `ConnStr`；**此文件是部署的核心状态，更新发布时必须保留**（见第 5 节）。
+
+## 4. systemd 服务
+
+`/etc/systemd/system/tdxsharp-api.service`：
+
+```ini
+[Unit]
+Description=TdxSharp.Api (TDX market data HTTP API)
+After=network.target docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/tdxsharp-api
+ExecStart=/srv/tdxsharp-api/TdxSharp.Api
+Restart=on-failure
+Environment=ASPNETCORE_URLS=http://0.0.0.0:8090
+Environment=DOTNET_SYSTEM_NET_DISABLEIPV6=1
+
+[Install]
+WantedBy=multi-user.target
+```
+
+连接池调优 drop-in `/etc/systemd/system/tdxsharp-api.service.d/pool.conf`：
+
+```ini
+[Service]
+Environment=TDX_POOL_SIZE=160
+Environment=TDX_POOL_PER_HOST=40
+Environment=TDX_HIST_GATE_MS=150
+```
+
+启用：
+
+```bash
+systemctl daemon-reload
+systemctl enable --now tdxsharp-api
+sleep 8 && systemctl is-active tdxsharp-api   # 期望 active
+```
+
+每日盘前自动重启（可选，清缓存保毫秒级实时）：
+
+```bash
+crontab -e
+# 06:30 重启（重启后自动预热：建连 + 维表，约 19 秒就绪）
+30 6 * * * systemctl restart tdxsharp-api
+```
+
+## 5. 更新部署流程（含关键教训）
+
+```bash
+# 1. 停服
+systemctl stop tdxsharp-api && sleep 2
+# 2. 解包覆盖
+tar xzf /tmp/tdxsharp_deploy.tar.gz -C /tmp && cp -r /tmp/publish/* /srv/tdxsharp-api/
+# 3. ★ 恢复配置 —— cp 覆盖会把 appsettings.json 换成脱敏模板（ConnStr 为空），
+#    F10 读库会静默失效：财务字段全 NULL、扫描清单为空、数据库未初始化告警。
+cp /srv/tdxsharp-api.bak.<备份目录>/appsettings.json /srv/tdxsharp-api/appsettings.json
+# 4. 启动
+systemctl start tdxsharp-api && sleep 8 && systemctl is-active tdxsharp-api
+```
+
+> 首次部署完成后，建议把 `/srv/tdxsharp-api` 备份为 `/srv/tdxsharp-api.bak.<日期>`（含注入好 ConnStr 的 appsettings.json），此后每次更新部署都从这里恢复配置。
+
+## 6. 部署验证清单
+
+```bash
+curl -s http://127.0.0.1:8090/healthz                                  # {"status":"ok"}
+curl -s http://127.0.0.1:8090/api/debug/pool                           # 连接池各节点
+curl -s "http://127.0.0.1:8090/api/financial?symbols=600519.SH&table=metrics" | head -c 300
+# ↑ period_end 应为真实报告期且指标非空（F10 库生效的标志）
+curl -s "http://127.0.0.1:8090/api/adj_factor?symbol=600519.SH"        # 4 字段契约
+curl -s http://127.0.0.1:8090/api/f10/progress                          # 库覆盖 rows_in_db/symbols_in_db
+curl -s "http://127.0.0.1:8090/v1/exchanges/SH/instruments?type=stock" | head -c 300
+# ↑ ext 应含 tick_size/limit_up/limit_down（股本字段启动 90 秒后由 enrich 循环补齐）
+```
+
+全市场数据就绪时间：服务启动后预热约 19 秒（建连 + 维表）；维表股本 enrich 约 2 分钟内完成；除权因子按请求惰性缓存。
+
+## 7. TSP 对接
+
+1. `deploy/tdxsharp.yaml` → TSP 的 `data/data_sources/tdxsharp.yaml`（声明式数据源）
+2. TSP 面板/`secrets.json` 设置 `tickflow_base_url = http://<tdxapi>:8090`
+3. 财务数据源偏好选择 `tdxsharp`；触发一次标的维表同步与财务同步
+
+对接零改 TSP 上游代码：维表经 tickflow SDK 兼容路由，财务/除权经声明式数据源 YAML 映射。
+
+## 8. 常见问题
+
+| 现象 | 根因 | 处置 |
+| --- | --- | --- |
+| 财务字段全 NULL | appsettings.json 被 cp 覆盖，ConnStr 丢失 | 恢复备份配置并重启 |
+| `F10 扫描: 股票清单为空` | 维表行形态变更后 Bridge 取字段方式未同步（见 `Composition/F10SymbolProviderBridge.cs`） | 保持字典/反射双兼容 |
+| 测试页某接口 `Unexpected end of JSON input` | 参数绑定失败返回 400 空 body | 检查参数类型与取值范围 |
+| 首个请求慢 | 连接池/缓存冷启动 | 启动预热自动完成；除权因子首个约 1 秒后进入 6 小时缓存 |
