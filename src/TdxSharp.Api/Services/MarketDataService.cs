@@ -2948,6 +2948,14 @@ public class MarketDataService : IDisposable
         await Ex.GetTradeAsync(market, code, 0, 1800, ct);
 
     /// <summary>解析 "600000.SH" → (600000, Exchange)</summary>
+    /// <summary>
+    /// 解析 "600000.SH" → 规范化完整形态。Code 返回<b>带市场信息的完整代码</b>
+    /// （点后缀形态原样保留 "000001.SH"；裸代码返回 AddPrefix 规范形态 "sz000001"）。
+    /// 历史教训: 曾返回裸 6 位, 下游协议层 Quote/分时/K 线帧内 ParseInstrument 对
+    /// 裸代码按前缀规则推断市场(00→SZ) — 00 开头的沪市指数(上证/科创综指/沪深300)
+    /// 全部错位成深市同码证券(上证指数返回平安银行)。协议层 ParseInstrument 对
+    /// 前缀/点后缀形态均正确解析, 故 Code 一律携带市场信息。
+    /// </summary>
     private static (string Code, Exchange Exchange) ParseSymbol(string symbol)
     {
         var parts = symbol.Split('.');
@@ -2960,11 +2968,11 @@ public class MarketDataService : IDisposable
                 "BJ" => Exchange.BJ,
                 _ => throw new FormatException($"不支持的市场: {parts[1]}"),
             };
-            return (parts[0], ex);
+            return (symbol, ex);
         }
-        // 无后缀：自动识别
+        // 无后缀：自动识别, 并返回带前缀的规范形态(避免下游再次推断)
         var i = Market.ParseInstrument(symbol);
-        return (i.Code, i.Exchange);
+        return (Market.AddPrefix(i.Code), i.Exchange);
     }
 
     public void Dispose()
