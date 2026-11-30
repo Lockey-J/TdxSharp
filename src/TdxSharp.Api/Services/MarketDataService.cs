@@ -363,6 +363,19 @@ public class MarketDataService : IDisposable
         row is Dictionary<string, object?> d && d.TryGetValue(key, out var v)
             ? (string?)v ?? "" : "";
 
+    // 维表行字段双兼容读取: 行已是 Dictionary 形态, dynamic 反射取字段会抛
+    // RuntimeBinderException —— 全部改走本 helper (Dictionary 优先, 反射兜底旧匿名对象)。
+    private static string? SymOf(object? row) => RowField(row, "symbol");
+    private static string? NameOf(object? row) => RowField(row, "name");
+
+    private static string? RowField(object? row, string key) =>
+        row switch
+        {
+            Dictionary<string, object?> d when d.TryGetValue(key, out var v) => v as string,
+            null => null,
+            _ => row.GetType().GetProperty(key)?.GetValue(row) as string,
+        };
+
     /// <summary>
     /// 股本 enrich 循环: 低频(启动后 90 秒首轮 + 每日 06:40)对全市场股票逐股拉 FinanceInfo,
     /// 补 ext 的 listing_date/total_shares/float_shares, 完成后失效缓存并重建落盘。
@@ -738,7 +751,7 @@ public class MarketDataService : IDisposable
             {
                 foreach (object row in _realtimeAllCache)
                 {
-                    try { merged[(string)((dynamic)row).symbol] = row; } catch { }
+                    try { merged[SymOf(row) ?? ""] = row; } catch { }
                 }
             }
             foreach (var kv in cached)
@@ -750,7 +763,7 @@ public class MarketDataService : IDisposable
             {
                 // 固定按 symbol 排序返回 (2026-11-26 按需求, 下游展示/比对顺序稳定)
                 var mergedList = merged.Values
-                    .OrderBy(r => (string)((dynamic)r).symbol)
+                    .OrderBy(r => SymOf(r) ?? "")
                     .ToList();
                 _realtimeAllCache = mergedList;
                 _realtimeAllCacheTime = DateTime.UtcNow;
@@ -831,7 +844,7 @@ public class MarketDataService : IDisposable
             }
             // 固定按 symbol 排序返回
             _realtimeAllCacheTime = DateTime.UtcNow;
-            return list.OrderBy(r => (string)((dynamic)r).symbol).ToList();
+            return list.OrderBy(r => SymOf(r) ?? "").ToList();
         }
         finally
         {
@@ -888,7 +901,7 @@ public class MarketDataService : IDisposable
                 await Task.WhenAll(tasks);
                 if (list.Count >= codes.Count / 2)
                 {
-                    _realtimeAllCache = list.OrderBy(r => (string)((dynamic)r).symbol).ToList();
+                    _realtimeAllCache = list.OrderBy(r => SymOf(r) ?? "").ToList();
                     _realtimeAllCacheTime = DateTime.UtcNow;
                     _logger.LogInformation(
                         "realtime_all 后台拉取完成: {Rows} 行, 耗时见前后日志", list.Count);
@@ -950,10 +963,11 @@ public class MarketDataService : IDisposable
             names = new Dictionary<string, string>();
             foreach (var x in await GetInstrumentsAsync("stock", ct))
             {
-                var d = (dynamic)x;
-                if (d.name is string nm2)
+                var nm2 = NameOf(x);
+                var sym2 = SymOf(x);
+                if (nm2 != null && sym2 != null)
                 {
-                    names[(string)d.symbol] = nm2;
+                    names[sym2] = nm2;
                 }
             }
         }
@@ -1308,7 +1322,7 @@ public class MarketDataService : IDisposable
         try
         {
             var symbols = await GetInstrumentsAsync("stock", ct);
-            var list = symbols.Select(x => (string)((dynamic)x).symbol).ToList();
+            var list = symbols.Select(x => SymOf(x) ?? "").ToList();
             var t0 = DateTime.Now;
             var gate = new SemaphoreSlim(100, 100);
             var filled = 0;
