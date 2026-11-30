@@ -10,6 +10,11 @@ using TdxSharp.Api.Composition;
 using TdxSharp.Api.Modules.F10Finance;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// 线程池最小线程数(2026-11-30): 默认最小=CPU核数, 大量并发 socket 操作时
+// 线程注入速率(~1/秒)跟不上 → worker/IO 线程饥饿 → 新连接在 accept 层被 RST
+// (curl 0.1s HTTP=000 而应用 12s 后才完成处理的秒断形态)。
+System.Threading.ThreadPool.SetMinThreads(200, 200);
 builder.Services.AddSingleton<MarketDataService>();
 // F10Finance 独立采集模块（每日 21:00 增量扫描披露，见 docs/F10_FINANCE.md）
 builder.Services.AddF10Finance(builder.Configuration);
