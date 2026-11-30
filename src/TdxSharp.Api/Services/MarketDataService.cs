@@ -41,17 +41,17 @@ public class MarketDataService : IDisposable
     private readonly SemaphoreSlim[] _rtGates;
     private readonly SemaphoreSlim[] _rtInitGates;
     private int _rtRr;
-    // 实时池节点分配(与主池线路隔离): Hosts.All = 上海16(0-15) + 北京9(16-24)
-    // + 广州15(25-39) + 武汉1(40) 共 41 节点。主池 PerHost=10 占上海 16 节点(各 10 会话),
-    // 实时池 40 连接独占北京 8 节点(RtHostOffset=16, RtPerHost=5 → 各 5 会话) —
-    // 两池节点零重叠, 单节点最大 10 会话 < 实测上限 64+
-    // (2026-11-30 dial-burst 压测: 节点饱和后拒新会话, 70 会话/节点仍正常)。
-    // 故障漂移兜底: 线路整体故障时 DialHostsAsync 自动漂移到序列后续节点(不限于本池段)。
+    // 实时池节点分配(全节点轮转, 不按区域): Hosts.All 共 41 节点。主池 160 连接
+    // PerHost=4 均摊节点 0-39(各 4 会话); 实时池 40 连接错开半圈(offset=20 → 节点
+    // 20-29)各 4 会话 — 重叠节点总负载 8 会话, 远低于实测单节点上限 64+
+    // (2026-11-30 dial-burst 压测: 顺序拨 80 全成功; 饱和节点拒新会话)。
+    // "认节点": 请求超时/踢连接的节点进入 _badHosts 冷却(10 分钟), 拨号时后置;
+    // 线路故障漂移兜底不变。
     private static readonly int RtPerHost = Math.Clamp(
-        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_PER_HOST"), out var rph) && rph > 0 ? rph : 5,
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_PER_HOST"), out var rph) && rph > 0 ? rph : 4,
         1, 45);
     private static readonly int RtHostOffset = Math.Clamp(
-        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_HOST_OFFSET"), out var rho) ? rho : 16,
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_HOST_OFFSET"), out var rho) ? rho : 20,
         0, 40);
     // 每个 slot 独立建连锁: 大池(50 连接)惰性建立时, 全局单锁会让建连串行
     // （50 × ~0.4s ≈ 20 秒, 2026-11-25 实测首次 realtime_all 17.7s 的主因）；
