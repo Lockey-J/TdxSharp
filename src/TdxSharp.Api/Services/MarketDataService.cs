@@ -958,7 +958,13 @@ public class MarketDataService : IDisposable
         var pending = new List<string>();
         lock (_intradayQuotesLock)
         {
-            var fresh = DateTime.Now.AddSeconds(-2); // 缓存行>2s 视为过期走实时池兜底(扫描循环 1s 一轮)
+            // v3 时段感知新鲜度 (2026-12-01): 盘中 2s(行情在变); 非交易时段 2h——
+            // 行情定格, 缓存直供避免深夜/早盘的兜底拨号预热(实测 10s+)。
+            // 缓存超期后兜底一次并写回缓存, 重新获得 2h 直供窗口。
+            var freshWindow = IsInSession()
+                ? TimeSpan.FromSeconds(2)
+                : TimeSpan.FromHours(2);
+            var fresh = DateTime.Now - freshWindow;
             foreach (var s in symbols)
             {
                 if (_intradayQuotes.TryGetValue(s, out var e) && e.Ts >= fresh && e.Q != null)
@@ -1006,6 +1012,19 @@ public class MarketDataService : IDisposable
             string? nm2 = null;
             names?.TryGetValue(pending[i], out nm2);
             list.Add(FormatRealtimeRow(pending[i], quotes[i], nm2, ts));
+            // 兜底结果写回快照缓存: 非交易时段缓存超期后由兜底重建,
+            // 重新获得 2h 直供窗口(深夜/早盘不再逐波拨号)。
+            if (quotes[i] != null)
+            {
+                lock (_intradayQuotesLock)
+                {
+                    _intradayQuotes[pending[i]] = new IntradayQuoteEntry
+                    {
+                        Q = quotes[i],
+                        Ts = DateTime.Now,
+                    };
+                }
+            }
         }
         return list;
     }
@@ -1285,15 +1304,28 @@ public class MarketDataService : IDisposable
                             _lastRtKeepAlive = DateTime.UtcNow;
                             _ = Task.Run(async () =>
                             {
-                                foreach (var conn in _rtPool)
+                                // 死连接清理后【立即重拨】: 只清理不重建会让早晨第一波
+                                // 全量重拨(40 连接并发拨号+失败重试, 实测 10s+ 预热)。
+                                for (int i = 0; i < _rtPool.Length; i++)
                                 {
-                                    if (conn == null) continue;
-                                    if (!conn.IsAlive())
+                                    var conn = _rtPool[i];
+                                    if (conn != null && conn.IsAlive())
                                     {
-                                        try { conn.Dispose(); } catch { }
+                                        try { await conn.GetQuoteAsync(new[] { "600519" }); } catch { }
                                         continue;
                                     }
-                                    try { await conn.GetQuoteAsync(new[] { "600519" }); } catch { }
+                                    if (conn != null)
+                                    {
+                                        try { conn.Dispose(); } catch { }
+                                    }
+                                    try
+                                    {
+                                        await DialPoolConnAsync(_rtPool, _rtGates, _rtInitGates,
+                                            i, RtPerHost, RtHostOffset, trackConn0: false,
+                                            CancellationToken.None);
+                                    }
+                                    catch { /* 单 slot 拨号失败不影响其他 slot */
+                                    }
                                 }
                             });
                         }
