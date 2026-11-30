@@ -142,7 +142,10 @@ public class StConn : IDisposable
             throw new ArgumentException("单次数量不能超过800");
         }
         var i = Market.ParseInstrument(code);
-        var isIndex = Market.IsIndex(Market.AddPrefix(i.Code)) && i.Exchange is Exchange.SH or Exchange.SZ or Exchange.BJ;
+        // 指数判定用原始 code 形态: IsIndex 支持点后缀(000001.SH)与前缀(sh000001)。
+        // 不可用 AddPrefix(i.Code) — AddPrefix 对 00 开头按 SZ 股票规则加前缀,
+        // 00 开头的沪市指数(上证/科创综指/沪深300)会被错判成股票 → Kind 错 → 解码空。
+        var isIndex = Market.IsIndex(code) && i.Exchange is Exchange.SH or Exchange.SZ or Exchange.BJ;
         var cache = new KlineCache
         {
             Type = category,
