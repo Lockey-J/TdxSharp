@@ -945,14 +945,10 @@ public class MarketDataService : IDisposable
         {
             return list;
         }
-        var codes = new List<string>();
-        foreach (var s in pending)
-        {
-            var (code, _) = ParseSymbol(s);
-            codes.Add(code);
-        }
-        // 兜底走实时专用池(与主池物理隔离, 不被分钟批量拉取抢占)
-        var quotes = await SendAsync(c => c.GetQuoteAsync(codes.ToArray()), ct, useRtPool: true);
+        // 兜底走实时专用池(与主池物理隔离, 不被分钟批量拉取抢占)。
+        // 传完整 symbol(000001.SH)而非裸代码: Quote 帧内 Parse 对裸 6 位按前缀规则
+        // 推断市场(00→SZ), 00 开头的沪市指数(上证/科创综指)会错位成深市代码。
+        var quotes = await SendAsync(c => c.GetQuoteAsync(pending.ToArray()), ct, useRtPool: true);
         // 行情时间戳（毫秒，北京墙钟）：TSP 契约字段 quote_ts 的来源，
         // 用于自选列表"更新时间"显示与新鲜度判定。通达信报价帧的 ServerTime
         // 为未解析保留字段（格式不可靠），用拉取时刻代替。
@@ -1097,8 +1093,8 @@ public class MarketDataService : IDisposable
 
     public async Task<List<object>> GetDepth5Async(string[] symbols, CancellationToken ct)
     {
-        var codes = symbols.Select(s => ParseSymbol(s).Item1).ToArray();
-        var quotes = await SendAsync(c => c.GetQuoteAsync(codes.ToArray()), ct);
+        // 完整 symbol 直传(裸 6 位对 00 开头的沪市指数会错位市场, 同 GetRealtimeAsync)
+        var quotes = await SendAsync(c => c.GetQuoteAsync(symbols), ct);
         // TSP depth5 契约: 数量单位手, 1 档→5 档排列, timestamp 毫秒 Unix 时间戳
         // (YAML 源层 _normalize_depth_levels 消费 asks/bids 数组对, timestamp 备用)
         var depthTs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
@@ -1167,10 +1163,7 @@ public class MarketDataService : IDisposable
             {
                 try
                 {
-                    var quoteCodes = symbols
-                        .Select(s => ParseSymbol(s).Item1)
-                        .Distinct()
-                        .ToArray();
+                    var quoteCodes = symbols.Distinct().ToArray();
                     var quotes = await SendAsync(c => c.GetQuoteAsync(quoteCodes), ct, timeoutSec: 20);
                     var nowTs = DateTime.Now;
                     for (int qi = 0; qi < quotes.Count && qi < symbols.Length; qi++)
@@ -1271,19 +1264,15 @@ public class MarketDataService : IDisposable
                         await gate.WaitAsync(CancellationToken.None);
                         try
                         {
-                            var bare = new string[chunk.Length];
-                            for (int i = 0; i < chunk.Length; i++)
-                            {
-                                bare[i] = ParseSymbol(chunk[i]).Item1;
-                            }
+                            // 完整 symbol 直传(裸 6 位对 00 开头沪市指数错位市场)
                             var quotes = await SendAsync(
-                                c => c.GetQuoteAsync(bare), CancellationToken.None, timeoutSec: 10);
+                                c => c.GetQuoteAsync(chunk), CancellationToken.None, timeoutSec: 10);
                             var ts = DateTime.Now;
                             for (int i = 0; i < quotes.Count && i < chunk.Length; i++)
                             {
                                 var q = quotes[i];
                                 if (q?.Kline == null) continue;
-                                FeedAgg(bare[i], q.Kline.Close, q.Kline.Volume, q.Kline.Amount, ts);
+                                FeedAgg(ParseSymbol(chunk[i]).Item1, q.Kline.Close, q.Kline.Volume, q.Kline.Amount, ts);
                                 lock (_intradayQuotesLock)
                                 {
                                     _intradayQuotes[chunk[i].Trim()] = new IntradayQuoteEntry { Q = q, Ts = ts };
