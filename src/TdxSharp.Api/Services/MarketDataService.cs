@@ -1781,7 +1781,13 @@ public class MarketDataService : IDisposable
     // 历史分笔全局节流阀：通达信服务器对分笔历史请求有持续速率限制，
     // 超过阈值（实测 ~10+ req/s）后返回合法空帧（批量补齐曾整批被限流）。
     // 仅对历史日期生效；当日分笔（修复轮高频路径）不节流。
-    private static readonly SemaphoreSlim HistTickGate = new(1, 1);
+    // 并发 4 路(2026-12-01): 大窗口同步(21 日 x 5600 股 = 8.4 万分时请求)在
+    // 1 路串行 + 60ms 间隔下吞吐仅 2.2 日/s, 全市场需 10+ 小时; 4 路并发 +
+    // 60ms 间隔 ≈ 8-10 req/s, 配合分时接口 1.5s 空帧重试防御, 全市场 ~2.5h。
+    private static readonly int HistTickConcurrency = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_HIST_GATE_CONC"), out var hc) && hc >= 1 ? hc : 4,
+        1, 16);
+    private static readonly SemaphoreSlim HistTickGate = new(HistTickConcurrency, HistTickConcurrency);
     // 历史分时/分笔节流间隔: TDX_HIST_GATE_MS 环境变量可调 (0 = 完全放开并发,
     // 用于压测分时图接口的限流特性; 默认 150ms 防通达信分笔历史限流)。
     private static readonly int HistTickIntervalMs =
