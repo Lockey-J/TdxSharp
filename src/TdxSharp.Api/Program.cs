@@ -309,6 +309,30 @@ app.MapF10Endpoints();
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
 
 // 连接池状态：各连接的服务器地址（负载均衡验证）
+// debug: 实时池逐 slot 状态 —— 卡死时定位实时池专属故障(死连接/gate 排队/节点分布)
+app.MapGet("/api/debug/rtpool", (MarketDataService svc) =>
+{
+    var rows = svc.RtPoolSnapshot();
+    return Results.Ok(new { ok = true, total = rows.Count, slots = rows });
+});
+
+// debug: 线程池/运行时状态 —— 卡死时远程定位(线程饥饿/阻塞/队列)
+app.MapGet("/api/debug/threads", () =>
+{
+    ThreadPool.GetMaxThreads(out var maxW, out var maxIO);
+    ThreadPool.GetAvailableThreads(out var availW, out var availIO);
+    ThreadPool.ThreadCount.GetHashCode();
+    return Results.Ok(new
+    {
+        ok = true,
+        thread_count = ThreadPool.ThreadCount,
+        worker = new { max = maxW, available = availW, busy = maxW - availW },
+        io = new { max = maxIO, available = availIO, busy = maxIO - availIO },
+        pending_work_items = ThreadPool.PendingWorkItemCount,
+        completed = ThreadPool.CompletedWorkItemCount,
+    });
+});
+
 app.MapGet("/api/debug/pool", (MarketDataService svc) =>
 {
     var keys = svc.PoolKeys();

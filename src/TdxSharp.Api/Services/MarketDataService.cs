@@ -152,6 +152,24 @@ public class MarketDataService : IDisposable
         if (ReferenceEquals(pool, _pool) && slot == 0) _conn0 = null;
     }
 
+    /// <summary>实时池逐 slot 快照（诊断用）：连接键/活性/状态，不触发拨号。</summary>
+    public List<object> RtPoolSnapshot()
+    {
+        var rows = new List<object>();
+        for (int i = 0; i < _rtPool.Length; i++)
+        {
+            var conn = _rtPool[i];
+            rows.Add(new
+            {
+                slot = i,
+                key = conn?.Key,
+                connected = conn?.Connected,
+                alive = conn?.IsAlive(),
+            });
+        }
+        return rows;
+    }
+
     /// <summary>连接池中各连接的服务器地址（触发惰性建立后返回）</summary>
     public string[] PoolKeys()
     {
