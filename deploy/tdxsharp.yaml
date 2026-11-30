@@ -98,8 +98,10 @@ datasets:
     url: http://192.168.0.22:8090/api/minute
     method: GET
     batch: 1
-    rpm: 300
-    timeout: 60.0
+    # 大窗口同步(单股 15-21 交易日逐日分时 + 全局节流)单请求可达 10-30s,
+    # 并发排队再加成 → 60s 必超时(ReadTimeout); 180s + rpm 对齐节流吞吐
+    rpm: 100
+    timeout: 180.0
     response_path: data
     field_map:
       symbol: symbol

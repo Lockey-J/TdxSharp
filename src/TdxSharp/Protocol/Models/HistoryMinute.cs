@@ -105,7 +105,11 @@ public static class HistoryMinuteMessage
     {
         if (bs.Length < 6)
         {
-            throw new InvalidDataException("数据长度不足");
+            // 空响应帧 = 非交易日/无分时数据的合法空响应 — 返回 0 条而非抛错。
+            // 曾因窗口模式逐自然日遍历撞周末空帧: 每帧抛 InvalidDataException →
+            // 连接毒化+节点冷却 → 冷却表被空帧污染 → 拨号序列枯竭 → 连锁失败。
+            // 真正的协议失步由下方 Count>容量 校验与后续解码兜底。
+            return new MinuteResp { Count = 0, List = new List<MinutePoint>() };
         }
         var session = cache?.Session ?? TradingSession.Domestic;
 
