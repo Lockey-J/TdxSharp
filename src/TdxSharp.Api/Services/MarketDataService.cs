@@ -901,7 +901,7 @@ public class MarketDataService : IDisposable
         var pending = new List<string>();
         lock (_intradayQuotesLock)
         {
-            var fresh = DateTime.Now.AddSeconds(-15);
+            var fresh = DateTime.Now.AddSeconds(-2); // 缓存行>2s 视为过期走实时池兜底(扫描循环 1s 一轮)
             foreach (var s in symbols)
             {
                 if (_intradayQuotes.TryGetValue(s, out var e) && e.Ts >= fresh && e.Q != null)
