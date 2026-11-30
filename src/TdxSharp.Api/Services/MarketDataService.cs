@@ -181,10 +181,11 @@ public class MarketDataService : IDisposable
                 // 返回空帧毒化整个池位。请求超时(TimeoutException): TCP 半开连接
                 // (连得上但服务无响应)会永远复用坏连接 → 每次重试再耗满超时。
                 // 两者都强制丢弃重建 + 节点冷却, 让拨号取新连接(避开坏节点)。
-                if (e is InvalidDataException or TimeoutException && conn != null)
+                if (e is InvalidDataException or TimeoutException or IOException && conn != null)
                 {
                     PoisonConnection(pool, slot, conn,
-                        e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步");
+                        e is TimeoutException ? "请求超时(疑似半开连接)"
+                        : e is IOException ? "连接被对端断开(节点踢连接)" : "协议失步");
                 }
                 await Task.Delay(2000, ct);
             }
@@ -221,19 +222,19 @@ public class MarketDataService : IDisposable
                     if (attempt >= 1 || ct.IsCancellationRequested)
                     {
                         // 最终失败同样毒化: 超时/失步的半开连接不留在池里
-                        if (e is InvalidDataException or TimeoutException && conn != null)
+                        if (e is InvalidDataException or TimeoutException or IOException && conn != null)
                         {
                             PoisonConnection(pool, slot, conn,
-                                e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步",
+                                e is TimeoutException ? "请求超时(疑似半开连接)" : e is IOException ? "连接被对端断开(节点踢连接)" : "协议失步",
                                 $"({sym})");
                         }
                         return (Sym: sym, Ok: false, Data: null, Err: e.Message);
                     }
                     // 协议失步毒化连接: 同 SendAsync, 强制丢弃重建; 超时同理(半开连接复用会循环耗满超时)
-                    if (e is InvalidDataException or TimeoutException && conn != null)
+                    if (e is InvalidDataException or TimeoutException or IOException && conn != null)
                     {
                         PoisonConnection(pool, slot, conn,
-                            e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步",
+                            e is TimeoutException ? "请求超时(疑似半开连接)" : e is IOException ? "连接被对端断开(节点踢连接)" : "协议失步",
                             $"({sym})");
                     }
                     await Task.Delay(1500, ct);
