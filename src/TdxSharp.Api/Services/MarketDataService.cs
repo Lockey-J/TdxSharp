@@ -30,6 +30,17 @@ public class MarketDataService : IDisposable
     private readonly StConn?[] _pool = new StConn[PoolSize];
     private readonly SemaphoreSlim[] _gates;
     private int _rr;
+
+    // 实时行情专用池 (2026-11-30): realtime 是高频轻量请求, 与 intraday 分钟
+    // 批量拉取(TSP 订阅每 7-10s 一轮全市场)共用主池时, per-slot 锁排队会让
+    // realtime 卡 20-186s。独立池物理隔离, 互不抢占。
+    private static readonly int RtPoolSize = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_POOL_SIZE"), out var rn) && rn > 0 ? rn : 40,
+        1, 100);
+    private readonly StConn?[] _rtPool = new StConn[RtPoolSize];
+    private readonly SemaphoreSlim[] _rtGates;
+    private readonly SemaphoreSlim[] _rtInitGates;
+    private int _rtRr;
     // 每个 slot 独立建连锁: 大池(50 连接)惰性建立时, 全局单锁会让建连串行
     // （50 × ~0.4s ≈ 20 秒, 2026-11-25 实测首次 realtime_all 17.7s 的主因）；
     // per-slot 锁允许多连接并行拨号, 首次请求建连 ~1-2 秒。
@@ -43,22 +54,31 @@ public class MarketDataService : IDisposable
         _f10Reader = f10Reader;
         _gates = Enumerable.Range(0, PoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         _initGates = Enumerable.Range(0, PoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+        _rtGates = Enumerable.Range(0, RtPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+        _rtInitGates = Enumerable.Range(0, RtPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         EnsureFloatSharesAsync(); // 后台 F10 流通股本补全 (24h 刷新)
         StartIntradaySweepLoop(); // 盘中全市场快照扫描 → 分钟线聚合器 (~2s 一轮)
     }
 
-    private async Task<StConn> GetConnAsync(int index, CancellationToken ct)
+    private Task<StConn> GetConnAsync(int index, CancellationToken ct)
+        => DialPoolConnAsync(_pool, _gates, _initGates, index, trackConn0: true, ct);
+
+    private Task<StConn> GetRtConnAsync(int index, CancellationToken ct)
+        => DialPoolConnAsync(_rtPool, _rtGates, _rtInitGates, index, trackConn0: false, ct);
+
+    private async Task<StConn> DialPoolConnAsync(StConn?[] pool, SemaphoreSlim[] gates,
+        SemaphoreSlim[] initGates, int index, bool trackConn0, CancellationToken ct)
     {
-        var conn = _pool[index];
+        var conn = pool[index];
         if (conn != null && conn.Connected)
         {
             return conn;
         }
-        var initGate = _initGates[index];
+        var initGate = initGates[index];
         await initGate.WaitAsync(ct);
         try
         {
-            conn = _pool[index];
+            conn = pool[index];
             if (conn != null && conn.Connected)
             {
                 return conn;
@@ -82,8 +102,8 @@ public class MarketDataService : IDisposable
             }).WaitAsync(TimeSpan.FromSeconds(60), ct);
             conn.Disconnected += key => _logger.LogWarning("行情连接[{Index}]断开: {Key}", index, key);
             conn.Reconnected += key => _logger.LogInformation("行情连接[{Index}]已重连: {Key}", index, key);
-            _pool[index] = conn;
-            if (index == 0) _conn0 = conn;
+            pool[index] = conn;
+            if (trackConn0 && index == 0) _conn0 = conn;
             return conn;
         }
         finally
@@ -95,7 +115,7 @@ public class MarketDataService : IDisposable
     /// <summary>请求超时过的节点冷却表(半开连接特征: TCP 可建/已建但服务无响应)。重建拨号时后置。</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _badHosts = new();
 
-    private void PoisonConnection(int slot, StConn? conn, string reason, object? ctx = null)
+    private void PoisonConnection(StConn?[] pool, int slot, StConn? conn, string reason, object? ctx = null)
     {
         if (conn != null)
         {
@@ -103,8 +123,8 @@ public class MarketDataService : IDisposable
             _logger.LogWarning("连接[{Slot}]{Ctx}{Reason}，强制重建并冷却节点: {Key}", slot, ctx, reason, conn.Key);
             try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
         }
-        _pool[slot] = null;
-        if (slot == 0) _conn0 = null;
+        pool[slot] = null;
+        if (ReferenceEquals(pool, _pool) && slot == 0) _conn0 = null;
     }
 
     /// <summary>连接池中各连接的服务器地址（触发惰性建立后返回）</summary>
@@ -139,13 +159,17 @@ public class MarketDataService : IDisposable
 
     /// <summary>轮询取连接执行请求；失败等重连后重试</summary>
     private async Task<T> SendAsync<T>(Func<StConn, Task<T>> action, CancellationToken ct,
-        int timeoutSec = 20, int retries = 2)
+        int timeoutSec = 20, int retries = 2, bool useRtPool = false)
     {
-        int slot = Interlocked.Increment(ref _rr) % PoolSize;
+        int slot = Interlocked.Increment(ref useRtPool ? ref _rtRr : ref _rr) % (useRtPool ? RtPoolSize : PoolSize);
+        var pool = useRtPool ? _rtPool : _pool;
+        var gates = useRtPool ? _rtGates : _gates;
         for (int attempt = 0; ; attempt++)
         {
-            var conn = await GetConnAsync(slot, ct);
-            await _gates[slot].WaitAsync(ct);
+            var conn = useRtPool
+                ? await GetRtConnAsync(slot, ct)
+                : await GetConnAsync(slot, ct);
+            await gates[slot].WaitAsync(ct);
             try
             {
                 return await action(conn).WaitAsync(TimeSpan.FromSeconds(timeoutSec), ct);
@@ -156,32 +180,38 @@ public class MarketDataService : IDisposable
                 // 协议失步（数据长度不足等）：TCP 仍连着但解码流已错位, 之后会静默
                 // 返回空帧毒化整个池位。请求超时(TimeoutException): TCP 半开连接
                 // (连得上但服务无响应)会永远复用坏连接 → 每次重试再耗满超时。
-                // 两者都强制丢弃重建 + 节点冷却, 让 GetConnAsync 拨新连接(避开坏节点)。
+                // 两者都强制丢弃重建 + 节点冷却, 让拨号取新连接(避开坏节点)。
                 if (e is InvalidDataException or TimeoutException && conn != null)
                 {
-                    PoisonConnection(slot, conn,
+                    PoisonConnection(pool, slot, conn,
                         e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步");
                 }
                 await Task.Delay(2000, ct);
             }
             finally
             {
-                _gates[slot].Release();
+                gates[slot].Release();
             }
         }
     }
 
     /// <summary>并行执行一批请求（各连接独立），返回 (索引, 结果或异常)</summary>
     private async Task<List<object>> SendParallelAsync<T>(string[] symbols,
-        Func<StConn, string, CancellationToken, Task<T>> action, CancellationToken ct)
+        Func<StConn, string, CancellationToken, Task<T>> action, CancellationToken ct,
+        bool useRtPool = false)
     {
+        int poolSize = useRtPool ? RtPoolSize : PoolSize;
+        var pool = useRtPool ? _rtPool : _pool;
+        var gates = useRtPool ? _rtGates : _gates;
         var tasks = symbols.Select(async (sym, idx) =>
         {
-            int slot = Interlocked.Increment(ref _rr) % PoolSize;
+            int slot = Interlocked.Increment(ref useRtPool ? ref _rtRr : ref _rr) % poolSize;
             for (int attempt = 0; ; attempt++)
             {
-                var conn = await GetConnAsync(slot, ct);
-                await _gates[slot].WaitAsync(ct);
+                var conn = useRtPool
+                    ? await GetRtConnAsync(slot, ct)
+                    : await GetConnAsync(slot, ct);
+                await gates[slot].WaitAsync(ct);
                 try
                 {
                     return (Sym: sym, Ok: true, Data: (object?)await action(conn, sym, ct).WaitAsync(TimeSpan.FromSeconds(30), ct), Err: (string?)null);
@@ -193,7 +223,7 @@ public class MarketDataService : IDisposable
                         // 最终失败同样毒化: 超时/失步的半开连接不留在池里
                         if (e is InvalidDataException or TimeoutException && conn != null)
                         {
-                            PoisonConnection(slot, conn,
+                            PoisonConnection(pool, slot, conn,
                                 e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步",
                                 $"({sym})");
                         }
@@ -202,7 +232,7 @@ public class MarketDataService : IDisposable
                     // 协议失步毒化连接: 同 SendAsync, 强制丢弃重建; 超时同理(半开连接复用会循环耗满超时)
                     if (e is InvalidDataException or TimeoutException && conn != null)
                     {
-                        PoisonConnection(slot, conn,
+                        PoisonConnection(pool, slot, conn,
                             e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步",
                             $"({sym})");
                     }
@@ -210,7 +240,7 @@ public class MarketDataService : IDisposable
                 }
                 finally
                 {
-                    _gates[slot].Release();
+                    gates[slot].Release();
                 }
             }
         }).ToArray();
@@ -863,17 +893,42 @@ public class MarketDataService : IDisposable
 
     public async Task<List<object>> GetRealtimeAsync(string[] symbols, CancellationToken ct)
     {
+        var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        // v2 快照缓存优先 (2026-11-30): depth5 修复轮与 realtime_all 后台拉取顺带
+        // 缓存全市场行情(3s 内新鲜), 命中直接组装——零连接请求, 避开与 intraday
+        // 分钟批量拉取抢 slot 的排队(卡 111-186s 的根因)。未命中/过期走实时专用池兜底。
+        var list = new List<object>();
+        var pending = new List<string>();
+        lock (_intradayQuotesLock)
+        {
+            var fresh = DateTime.Now.AddSeconds(-15);
+            foreach (var s in symbols)
+            {
+                if (_intradayQuotes.TryGetValue(s, out var e) && e.Ts >= fresh && e.Q != null)
+                {
+                    list.Add(FormatRealtimeRow(s, e.Q, null, ts));
+                }
+                else
+                {
+                    pending.Add(s);
+                }
+            }
+        }
+        if (pending.Count == 0)
+        {
+            return list;
+        }
         var codes = new List<string>();
-        foreach (var s in symbols)
+        foreach (var s in pending)
         {
             var (code, _) = ParseSymbol(s);
             codes.Add(code);
         }
-        var quotes = await SendAsync(c => c.GetQuoteAsync(codes.ToArray()), ct);
+        // 兜底走实时专用池(与主池物理隔离, 不被分钟批量拉取抢占)
+        var quotes = await SendAsync(c => c.GetQuoteAsync(codes.ToArray()), ct, useRtPool: true);
         // 行情时间戳（毫秒，北京墙钟）：TSP 契约字段 quote_ts 的来源，
         // 用于自选列表"更新时间"显示与新鲜度判定。通达信报价帧的 ServerTime
         // 为未解析保留字段（格式不可靠），用拉取时刻代替。
-        var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
         // 名称字典（标的维表，供 TSP realtime 契约的可选 name 字段）
         Dictionary<string, string>? names = null;
         try
@@ -892,12 +947,11 @@ public class MarketDataService : IDisposable
         {
             // 维表失败时 name 置空（契约允许缺失置 null）
         }
-        var list = new List<object>();
-        for (int i = 0; i < quotes.Count && i < symbols.Length; i++)
+        for (int i = 0; i < quotes.Count && i < pending.Count; i++)
         {
             string? nm2 = null;
-            names?.TryGetValue(symbols[i], out nm2);
-            list.Add(FormatRealtimeRow(symbols[i], quotes[i], nm2, ts));
+            names?.TryGetValue(pending[i], out nm2);
+            list.Add(FormatRealtimeRow(pending[i], quotes[i], nm2, ts));
         }
         return list;
     }
