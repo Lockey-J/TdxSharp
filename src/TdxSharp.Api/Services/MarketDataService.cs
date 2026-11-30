@@ -68,7 +68,13 @@ public class MarketDataService : IDisposable
             // 上限约 50/台, 40 安全）。DialHostsAsync 从映射台开始、保留故障
             // 回退（映射台不可用时自动漂移下一台, 恢复后 slot 重建回归映射台）。
             var hostIdx = (index / PerHost) % Hosts.All.Length;
-            var rotated = Hosts.All.Skip(hostIdx).Concat(Hosts.All.Take(hostIdx)).ToArray();
+            // 请求超时过的节点(半开连接: TCP 连得上但服务无响应)排到拨号序列末尾,
+            // 冷却 10 分钟后恢复原优先级——避免重建拨号再次命中坏节点
+            var now = DateTime.UtcNow;
+            var rotated = Hosts.All.Skip(hostIdx).Concat(Hosts.All.Take(hostIdx))
+                .OrderBy(h => _badHosts.TryGetValue(h, out var t) &&
+                              now - t < TimeSpan.FromMinutes(10) ? 1 : 0)
+                .ToArray();
             conn = await StConn.DialHostsAsync(rotated, new ConnectionOptions
             {
                 Redial = true,
@@ -84,6 +90,21 @@ public class MarketDataService : IDisposable
         {
             initGate.Release();
         }
+    }
+
+    /// <summary>请求超时过的节点冷却表(半开连接特征: TCP 可建/已建但服务无响应)。重建拨号时后置。</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _badHosts = new();
+
+    private void PoisonConnection(int slot, StConn? conn, string reason, object? ctx = null)
+    {
+        if (conn != null)
+        {
+            _badHosts[conn.Key] = DateTime.UtcNow;
+            _logger.LogWarning("连接[{Slot}]{Ctx}{Reason}，强制重建并冷却节点: {Key}", slot, ctx, reason, conn.Key);
+            try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+        }
+        _pool[slot] = null;
+        if (slot == 0) _conn0 = null;
     }
 
     /// <summary>连接池中各连接的服务器地址（触发惰性建立后返回）</summary>
@@ -133,13 +154,13 @@ public class MarketDataService : IDisposable
             {
                 _logger.LogError(e, "请求失败（第 {Attempt} 次），等待重连后重试", attempt + 1);
                 // 协议失步（数据长度不足等）：TCP 仍连着但解码流已错位, 之后会静默
-                // 返回空帧毒化整个池位。强制丢弃重建, 让 GetConnAsync 拨新连接。
-                if (e is InvalidDataException && conn != null)
+                // 返回空帧毒化整个池位。请求超时(TimeoutException): TCP 半开连接
+                // (连得上但服务无响应)会永远复用坏连接 → 每次重试再耗满超时。
+                // 两者都强制丢弃重建 + 节点冷却, 让 GetConnAsync 拨新连接(避开坏节点)。
+                if (e is InvalidDataException or TimeoutException && conn != null)
                 {
-                    _logger.LogWarning("连接[{Slot}]协议失步，强制重建: {Key}", slot, conn.Key);
-                    try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
-                    _pool[slot] = null;
-                    if (slot == 0) _conn0 = null;
+                    PoisonConnection(slot, conn,
+                        e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步");
                 }
                 await Task.Delay(2000, ct);
             }
@@ -169,16 +190,21 @@ public class MarketDataService : IDisposable
                 {
                     if (attempt >= 1 || ct.IsCancellationRequested)
                     {
+                        // 最终失败同样毒化: 超时/失步的半开连接不留在池里
+                        if (e is InvalidDataException or TimeoutException && conn != null)
+                        {
+                            PoisonConnection(slot, conn,
+                                e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步",
+                                $"({sym})");
+                        }
                         return (Sym: sym, Ok: false, Data: null, Err: e.Message);
                     }
-                    // 协议失步毒化连接: 同 SendAsync, 强制丢弃重建
-                    if (e is InvalidDataException && conn != null)
+                    // 协议失步毒化连接: 同 SendAsync, 强制丢弃重建; 超时同理(半开连接复用会循环耗满超时)
+                    if (e is InvalidDataException or TimeoutException && conn != null)
                     {
-                        _logger.LogWarning("并行连接[{Slot}]协议失步，强制重建: {Key} ({Sym})",
-                            slot, conn.Key, sym);
-                        try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
-                        _pool[slot] = null;
-                        if (slot == 0) _conn0 = null;
+                        PoisonConnection(slot, conn,
+                            e is TimeoutException ? "请求超时(疑似半开连接)" : "协议失步",
+                            $"({sym})");
                     }
                     await Task.Delay(1500, ct);
                 }
