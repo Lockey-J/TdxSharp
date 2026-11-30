@@ -41,6 +41,7 @@ public class MarketDataService : IDisposable
     private readonly SemaphoreSlim[] _rtGates;
     private readonly SemaphoreSlim[] _rtInitGates;
     private int _rtRr;
+    private DateTime _lastRtKeepAlive = DateTime.MinValue;
     // 实时池节点分配(全节点轮转, 不按区域): Hosts.All 共 41 节点。主池 160 连接
     // PerHost=4 均摊节点 0-39(各 4 会话); 实时池 40 连接错开半圈(offset=20 → 节点
     // 20-29)各 4 会话 — 重叠节点总负载 8 会话, 远低于实测单节点上限 64+
@@ -84,7 +85,7 @@ public class MarketDataService : IDisposable
         bool trackConn0, CancellationToken ct)
     {
         var conn = pool[index];
-        if (conn != null && conn.Connected)
+        if (conn != null && conn.Connected && conn.IsAlive())
         {
             return conn;
         }
@@ -93,9 +94,20 @@ public class MarketDataService : IDisposable
         try
         {
             conn = pool[index];
-            if (conn != null && conn.Connected)
+            if (conn != null && conn.Connected && conn.IsAlive())
             {
                 return conn;
+            }
+            // Socket 级死连接(收盘后闲置被服务器踢, Connected 仍为 true)→ 毒化重建,
+            // 避免第一波请求逐个撞死连接等 20s 超时(2026-11-30 晚间卡根因)。
+            if (conn != null)
+            {
+                _badHosts[conn.Key] = DateTime.UtcNow;
+                _logger.LogWarning("连接[{Index}]Socket 活性检查失败，强制重建: {Key}", index, conn.Key);
+                try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+                conn = null;
+                pool[index] = null;
+                if (trackConn0 && index == 0) _conn0 = null;
             }
             // 节点分配: slot 按组映射 (index/perHost) + hostOffset —— 两池错开节点段,
             // 避免单节点会话叠加超限(dial-burst 实测单节点上限 64+, 节点饱和后拒新会话)。
@@ -1246,6 +1258,26 @@ public class MarketDataService : IDisposable
                             {
                                 _postCloseBackfillDay = null; // 下个 30s tick 重试
                             }
+                        }
+                        // 收盘时段实时池保活(每 2 个 tick ≈60s): 通达信服务器踢空闲会话,
+                        // 长时间闲置后实时池全死, 晚间第一波 realtime 兜底要经历
+                        // "撞死连接→毒化→重拨"的慢循环(实测 54-117s) — 主动心跳防死。
+                        if ((int)(DateTime.UtcNow - _lastRtKeepAlive).TotalSeconds >= 60)
+                        {
+                            _lastRtKeepAlive = DateTime.UtcNow;
+                            _ = Task.Run(async () =>
+                            {
+                                foreach (var conn in _rtPool)
+                                {
+                                    if (conn == null) continue;
+                                    if (!conn.IsAlive())
+                                    {
+                                        try { conn.Dispose(); } catch { }
+                                        continue;
+                                    }
+                                    try { await conn.GetQuoteAsync(new[] { "600519" }); } catch { }
+                                }
+                            });
                         }
                         await Task.Delay(30_000);
                         continue;

@@ -22,6 +22,9 @@ public class StConn : IDisposable
     /// <summary>是否已连接</summary>
     public bool Connected => _conn.Connected;
 
+    /// <summary>Socket 级活性检查: 识别被服务器踢掉/半开的死连接(Connected 仍为 true)</summary>
+    public bool IsAlive() => _conn.IsAlive();
+
     /// <summary>连接断开事件</summary>
     public event Action<string?>? Disconnected
     {

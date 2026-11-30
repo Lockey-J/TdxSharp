@@ -56,6 +56,27 @@ public class TdxConnection : IDisposable
     /// <summary>是否已连接</summary>
     public bool Connected => Interlocked.CompareExchange(ref _state, 0, 0) == 1;
 
+    /// <summary>
+    /// Socket 级活性检查（非阻塞）：对端断开(TCP 半开/被服务器踢)时 Connected 仍为
+    /// true，Poll(Read) 可读且无积压数据即为死连接。
+    /// </summary>
+    public bool IsAlive()
+    {
+        var c = _client;
+        if (c == null || !c.Connected) return false;
+        try
+        {
+            var s = c.Client;
+            if (s.Poll(0, SelectMode.SelectRead) && s.Available == 0) return false;
+            if (s.Poll(0, SelectMode.SelectError)) return false;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>连接断开事件（重连前触发）</summary>
     public event Action<string?>? Disconnected;
 
