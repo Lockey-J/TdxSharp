@@ -41,6 +41,18 @@ public class MarketDataService : IDisposable
     private readonly SemaphoreSlim[] _rtGates;
     private readonly SemaphoreSlim[] _rtInitGates;
     private int _rtRr;
+    // 实时池节点分配(与主池线路隔离): Hosts.All = 上海16(0-15) + 北京9(16-24)
+    // + 广州15(25-39) + 武汉1(40) 共 41 节点。主池 PerHost=10 占上海 16 节点(各 10 会话),
+    // 实时池 40 连接独占北京 8 节点(RtHostOffset=16, RtPerHost=5 → 各 5 会话) —
+    // 两池节点零重叠, 单节点最大 10 会话 < 实测上限 64+
+    // (2026-11-30 dial-burst 压测: 节点饱和后拒新会话, 70 会话/节点仍正常)。
+    // 故障漂移兜底: 线路整体故障时 DialHostsAsync 自动漂移到序列后续节点(不限于本池段)。
+    private static readonly int RtPerHost = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_PER_HOST"), out var rph) && rph > 0 ? rph : 5,
+        1, 45);
+    private static readonly int RtHostOffset = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_HOST_OFFSET"), out var rho) ? rho : 16,
+        0, 40);
     // 每个 slot 独立建连锁: 大池(50 连接)惰性建立时, 全局单锁会让建连串行
     // （50 × ~0.4s ≈ 20 秒, 2026-11-25 实测首次 realtime_all 17.7s 的主因）；
     // per-slot 锁允许多连接并行拨号, 首次请求建连 ~1-2 秒。
@@ -61,13 +73,15 @@ public class MarketDataService : IDisposable
     }
 
     private Task<StConn> GetConnAsync(int index, CancellationToken ct)
-        => DialPoolConnAsync(_pool, _gates, _initGates, index, trackConn0: true, ct);
+        => DialPoolConnAsync(_pool, _gates, _initGates, index, PerHost, 0, trackConn0: true, ct);
 
     private Task<StConn> GetRtConnAsync(int index, CancellationToken ct)
-        => DialPoolConnAsync(_rtPool, _rtGates, _rtInitGates, index, trackConn0: false, ct);
+        => DialPoolConnAsync(_rtPool, _rtGates, _rtInitGates, index, RtPerHost, RtHostOffset,
+            trackConn0: false, ct);
 
     private async Task<StConn> DialPoolConnAsync(StConn?[] pool, SemaphoreSlim[] gates,
-        SemaphoreSlim[] initGates, int index, bool trackConn0, CancellationToken ct)
+        SemaphoreSlim[] initGates, int index, int perHost, int hostOffset,
+        bool trackConn0, CancellationToken ct)
     {
         var conn = pool[index];
         if (conn != null && conn.Connected)
@@ -83,11 +97,10 @@ public class MarketDataService : IDisposable
             {
                 return conn;
             }
-            // 多台分布策略（2026-11-26 按需求恢复）: slot 按组映射服务器——
-            // slot 0-39 → 首台、40-79 → 第二台……每台 40 连接（TDX 登录会话
-            // 上限约 50/台, 40 安全）。DialHostsAsync 从映射台开始、保留故障
-            // 回退（映射台不可用时自动漂移下一台, 恢复后 slot 重建回归映射台）。
-            var hostIdx = (index / PerHost) % Hosts.All.Length;
+            // 节点分配: slot 按组映射 (index/perHost) + hostOffset —— 两池错开节点段,
+            // 避免单节点会话叠加超限(dial-burst 实测单节点上限 64+, 节点饱和后拒新会话)。
+            // DialHostsAsync 从映射台开始、保留故障回退（映射台不可用时自动漂移下一台）。
+            var hostIdx = ((index / perHost) + hostOffset) % Hosts.All.Length;
             // 请求超时过的节点(半开连接: TCP 连得上但服务无响应)排到拨号序列末尾,
             // 冷却 10 分钟后恢复原优先级——避免重建拨号再次命中坏节点
             var now = DateTime.UtcNow;

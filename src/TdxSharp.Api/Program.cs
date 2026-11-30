@@ -1,5 +1,7 @@
 using TdxSharp.Protocol;
 using TdxSharp.Protocol.Models;
+using TdxSharp;
+using TdxSharp.Api.Services;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -306,6 +308,73 @@ app.MapGet("/api/debug/pool", (MarketDataService svc) =>
 {
     var keys = svc.PoolKeys();
     return Results.Ok(new { ok = true, servers = keys, distinct = keys.Distinct().Count() });
+});
+
+// debug: 单节点拨号压测 —— 并发拨 N 条连接(可选每连接发 quote 激活会话),
+// 报告成功/拒绝分布。实测顺序拨 80 全成功, 并发拨+活跃会话才复现拒绝(瞬时建连速率限流)。
+app.MapGet("/api/debug/dial-burst", async (string? host, int count, int? concurrency, bool? probe, CancellationToken ct) =>
+{
+    var target = string.IsNullOrWhiteSpace(host) ? Hosts.All[0] : host;
+    var n = Math.Clamp(count, 1, 120);
+    var conc = Math.Clamp(concurrency ?? 1, 1, 120);
+    var doProbe = probe ?? false;
+    var ok = 0;
+    var fail = 0;
+    int? firstFailAt = null;
+    string? firstFailReason = null;
+    var conns = new List<StConn>();
+    var gate = new SemaphoreSlim(conc, conc);
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var tasks = Enumerable.Range(1, n).Select(async i =>
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            var conn = await StConn.DialHostsAsync(new[] { target }, new ConnectionOptions
+            {
+                Redial = false,          // 压测要求精确计数: 失败不重试
+                TimeoutMs = 8000,
+            }).WaitAsync(TimeSpan.FromSeconds(12), ct);
+            if (doProbe)
+            {
+                // 激活会话: 建连后发一次批量 quote(触发服务器对活跃会话的限流判定)
+                await conn.GetQuoteAsync(new[] { "600519" })
+                    .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            }
+            lock (conns) { conns.Add(conn); }
+            Interlocked.Increment(ref ok);
+        }
+        catch (Exception e)
+        {
+            var f = Interlocked.Increment(ref fail);
+            lock (conns) { }
+            firstFailAt ??= i;
+            firstFailReason ??= e.Message;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }).ToArray();
+    await Task.WhenAll(tasks);
+    sw.Stop();
+    foreach (var conn in conns)
+    {
+        try { conn.Dispose(); } catch { /* 压测连接用完即弃 */ }
+    }
+    return Results.Ok(new
+    {
+        ok = true,
+        host = target,
+        requested = n,
+        concurrency = conc,
+        probe = doProbe,
+        succeeded = ok,
+        rejected = fail,
+        first_reject_at = firstFailAt,
+        first_reject_reason = firstFailReason,
+        elapsed_ms = sw.ElapsedMilliseconds,
+    });
 });
 
 // instruments: 代码表
