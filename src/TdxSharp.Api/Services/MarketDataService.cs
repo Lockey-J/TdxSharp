@@ -958,11 +958,13 @@ public class MarketDataService : IDisposable
         var pending = new List<string>();
         lock (_intradayQuotesLock)
         {
-            // v4 统一 2s 新鲜度 (2026-12-01): 兜底流量【保留】——每 2s 一波兜底
-            // 请求让实时池持续有真实流量, 连接随时活跃(用户要求: 避免缓存直供
-            // 导致池闲置→被服务器踢→全量重拨复发); 保活心跳(60s)对未被兜底
-            // 流量覆盖的连接兜底维持; 死连接保活内即时重拨。三重保活。
-            var fresh = DateTime.Now.AddSeconds(-2);
+            // v5 心跳节奏 2 分钟 (2026-12-01): 非盘中行情定格, 缓存直供 2 分钟 →
+            // 过期兜底(心跳)写回缓存 → 再 2 分钟直供——兜底节奏放缓到 2 分钟/次,
+            // 连接活性由保活心跳(2 分钟)维持, 避免每 2s 一波兜底过于频繁。
+            // 盘中仍 2s(行情在变)。
+            var fresh = IsInSession()
+                ? DateTime.Now.AddSeconds(-2)
+                : DateTime.Now.AddMinutes(-2);
             foreach (var s in symbols)
             {
                 if (_intradayQuotes.TryGetValue(s, out var e) && e.Ts >= fresh && e.Q != null)
@@ -1297,7 +1299,12 @@ public class MarketDataService : IDisposable
                         // 收盘时段实时池保活(每 2 个 tick ≈60s): 通达信服务器踢空闲会话,
                         // 长时间闲置后实时池全死, 晚间第一波 realtime 兜底要经历
                         // "撞死连接→毒化→重拨"的慢循环(实测 54-117s) — 主动心跳防死。
-                        if ((int)(DateTime.UtcNow - _lastRtKeepAlive).TotalSeconds >= 60)
+                        // 窗口限定 16:00 ~ 次日 08:30(跨午夜): 盘中有扫描循环+兜底流量
+                        // 天然维持; 15:05-16:00 与 08:30-09:15 的短闲置(<1h)不会触发
+                        // 服务器踢会话, 无需保活(用户指定窗口)。
+                        var km = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
+                        var keepAliveWindow = km >= 960 || km < 510;
+                        if (keepAliveWindow && (int)(DateTime.UtcNow - _lastRtKeepAlive).TotalSeconds >= 120)
                         {
                             _lastRtKeepAlive = DateTime.UtcNow;
                             _ = Task.Run(async () =>
