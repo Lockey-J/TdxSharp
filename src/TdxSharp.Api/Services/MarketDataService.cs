@@ -958,13 +958,11 @@ public class MarketDataService : IDisposable
         var pending = new List<string>();
         lock (_intradayQuotesLock)
         {
-            // v3 时段感知新鲜度 (2026-12-01): 盘中 2s(行情在变); 非交易时段 2h——
-            // 行情定格, 缓存直供避免深夜/早盘的兜底拨号预热(实测 10s+)。
-            // 缓存超期后兜底一次并写回缓存, 重新获得 2h 直供窗口。
-            var freshWindow = IsInSession()
-                ? TimeSpan.FromSeconds(2)
-                : TimeSpan.FromHours(2);
-            var fresh = DateTime.Now - freshWindow;
+            // v4 统一 2s 新鲜度 (2026-12-01): 兜底流量【保留】——每 2s 一波兜底
+            // 请求让实时池持续有真实流量, 连接随时活跃(用户要求: 避免缓存直供
+            // 导致池闲置→被服务器踢→全量重拨复发); 保活心跳(60s)对未被兜底
+            // 流量覆盖的连接兜底维持; 死连接保活内即时重拨。三重保活。
+            var fresh = DateTime.Now.AddSeconds(-2);
             foreach (var s in symbols)
             {
                 if (_intradayQuotes.TryGetValue(s, out var e) && e.Ts >= fresh && e.Q != null)
