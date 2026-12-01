@@ -511,7 +511,7 @@ public class MarketDataService : IDisposable
     public async Task<List<object>> GetInstrumentsAsync(string assetType, CancellationToken ct)
     {
         if (assetType == "stock" && _instrumentsStockCache != null &&
-            DateTime.UtcNow - _instrumentsStockCacheTime < TimeSpan.FromMinutes(60))
+            DateTime.UtcNow - _instrumentsStockCacheTime < TimeSpan.FromHours(24))
         {
             return _instrumentsStockCache;
         }
@@ -522,7 +522,7 @@ public class MarketDataService : IDisposable
             {
                 await _instrumentsGate.WaitAsync(ct);
                 if (assetType == "stock" && _instrumentsStockCache != null &&
-                    DateTime.UtcNow - _instrumentsStockCacheTime < TimeSpan.FromMinutes(60))
+                    DateTime.UtcNow - _instrumentsStockCacheTime < TimeSpan.FromHours(24))
                 {
                     return _instrumentsStockCache;
                 }
@@ -1303,7 +1303,7 @@ public class MarketDataService : IDisposable
                         // 天然维持; 15:05-16:00 与 08:30-09:15 的短闲置(<1h)不会触发
                         // 服务器踢会话, 无需保活(用户指定窗口)。
                         var km = DateTime.Now.Hour * 60 + DateTime.Now.Minute;
-                        var keepAliveWindow = km >= 960 || km < 510;
+                        var keepAliveWindow = km >= 960 || km < 555;
                         if (keepAliveWindow && (int)(DateTime.UtcNow - _lastRtKeepAlive).TotalSeconds >= 120)
                         {
                             _lastRtKeepAlive = DateTime.UtcNow;
