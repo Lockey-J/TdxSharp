@@ -120,11 +120,36 @@ public class MarketDataService : IDisposable
                 .OrderBy(h => _badHosts.TryGetValue(h, out var t) &&
                               now - t < TimeSpan.FromMinutes(10) ? 1 : 0)
                 .ToArray();
-            conn = await StConn.DialHostsAsync(rotated, new ConnectionOptions
+            // 拨号候选收敛 + 可取消超时（2026-12-02 连接数爆炸根因修复）。
+            // 教训: 原实现传全量 41 台 × 10s 超时（最坏 400s），外层却用
+            // WaitAsync(60s) 直接抛弃 Task —— 底层拨号仍在跑, 最终建成的 StConn
+            // 无人引用但内部心跳定时器持续保活 → 孤儿 socket 永不超时, 实测累积
+            // 2214 条 ESTAB 到 7709（40 台 × ~50）。现改为: 首选台 + 3 台备份、
+            // 真实 CancellationTokenSource 取消底层拨号, 并对迟到连接强制回收。
+            var dialHosts = rotated.Take(4).ToArray();
+            using var dialCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            dialCts.CancelAfter(TimeSpan.FromSeconds(30));
+            var dialTask = StConn.DialHostsAsync(dialHosts, new ConnectionOptions
             {
                 Redial = true,
-                TimeoutMs = 10000,
-            }).WaitAsync(TimeSpan.FromSeconds(60), ct);
+                TimeoutMs = 8000,
+            }, dialCts.Token);
+            try
+            {
+                conn = await dialTask;
+            }
+            catch
+            {
+                // 兜底: 取消信号到达前已建成/正在建成的连接必须销毁, 否则又是孤儿
+                _ = dialTask.ContinueWith(t =>
+                {
+                    if (t.IsCompletedSuccessfully)
+                    {
+                        try { t.Result.Dispose(); } catch { /* 忽略回收异常 */ }
+                    }
+                }, TaskContinuationOptions.ExecuteSynchronously);
+                throw;
+            }
             conn.Disconnected += key => _logger.LogWarning("行情连接[{Index}]断开: {Key}", index, key);
             conn.Reconnected += key => _logger.LogInformation("行情连接[{Index}]已重连: {Key}", index, key);
             pool[index] = conn;
@@ -1169,32 +1194,6 @@ public class MarketDataService : IDisposable
         left.Quotes.AddRange(right.Quotes);
         left.Matched.AddRange(right.Matched);
         return (left.Quotes, left.Matched);
-    }
-
-    /// <summary>
-    /// 个股分红/除权除息事件（Gbbq 类别 1）：供股息率/股利支付率/分红次数因子使用。
-    /// fenhong_per_10 = 每 10 股派息(元), per_share_div = 每股派息(元)。
-    /// </summary>
-    public async Task<List<object>> GetGbbqXrxDAsync(string symbol, CancellationToken ct)
-    {
-        var (code, _) = ParseSymbol(symbol);
-        var gbbq = await SendAsync(c => c.GetGbbqAsync(code, CancellationToken.None), ct, timeoutSec: 60);
-        var result = new List<object>();
-        foreach (var g in gbbq.List.Where(g => g.IsXRXD()).OrderBy(g => g.Time))
-        {
-            var x = g.XrxD();
-            result.Add(new
-            {
-                symbol,
-                date = x.Time.Date.ToString("yyyy-MM-dd"),
-                fenhong_per_10 = x.Fenhong,
-                per_share_div = Math.Round(x.Fenhong / 10.0, 4),
-                songzhuangu = x.Songzhuangu,
-                peigu = x.Peigu,
-                peigujia = x.Peigujia,
-            });
-        }
-        return result;
     }
 
     public async Task<List<object>> GetDepth5Async(string[] symbols, CancellationToken ct)
@@ -2606,9 +2605,220 @@ public class MarketDataService : IDisposable
         return 0.10;
     }
 
+    // ---------- adj_factor 本地表(每日定时全市场落库, API 读表毫秒级) ----------
+
+    private static readonly string _adjFactorDiskPath = Path.Combine(
+        AppContext.BaseDirectory, "cache", "adj_factor_events.json");
+    private List<object>? _adjFactorTable;
+    private HashSet<string>? _adjFactorTableSymbols;
+    private DateTime _adjFactorTableLoadedAt = DateTime.MinValue;
+    private readonly object _adjTableLock = new();
+
+    /// <summary>每日定时循环: 首轮 150s 后(错开股本 enrich), 此后每日 06:45。</summary>
+    public async Task StartAdjFactorSyncLoopAsync(CancellationToken ct)
+    {
+        _logger.LogInformation("除权因子落库循环启动(150s 后首轮, 此后每日 06:45)");
+        var lastRunDate = DateTime.MinValue;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(150), ct);
+                var today = DateTime.Today;
+                if (lastRunDate == today)
+                {
+                    var next = today.AddDays(1).AddHours(6).AddMinutes(45);
+                    var wait = next - DateTime.Now;
+                    if (wait > TimeSpan.Zero)
+                    {
+                        await Task.Delay(wait, ct);
+                    }
+                    today = DateTime.Today;
+                }
+                lastRunDate = today;
+                await SyncAdjFactorEventsAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception e)
+            {
+                // 当日重试(10 分钟间隔, 最多至 23:00): 落库失败若直接等到次日 06:45,
+                // 当天表就是空的——全量拉取可能撞上其他任务(如 TSP 同步 job)导致
+                // 连接池耗尽失败, 错峰重试大概率成功。
+                _logger.LogWarning("除权因子落库失败(10 分钟后重试, 23:00 前有效): {Msg}", e.Message);
+                if (DateTime.Now.Hour < 23)
+                {
+                    lastRunDate = DateTime.MinValue; // 允许当日重试
+                }
+                await Task.Delay(TimeSpan.FromMinutes(10), ct);
+            }
+        }
+    }
+
+    /// <summary>全市场逐股 GBBQ+日K → AdjEvent 明细 → 落库(JSON) + 内存表刷新。</summary>
+    private async Task SyncAdjFactorEventsAsync(CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var rows = await GetInstrumentsAsync("stock", ct);
+        var symbols = rows
+            .Select(r => RowStr(r, "symbol"))
+            .Where(s => !s.EndsWith(".BJ"))
+            .ToList();
+        if (symbols.Count == 0)
+        {
+            _logger.LogWarning("除权因子落库跳过: 维表为空");
+            return;
+        }
+        _logger.LogInformation("除权因子落库开始: {Count} 只", symbols.Count);
+        var enriched = await SendParallelAsync(symbols.ToArray(), async (conn, sym, token) =>
+        {
+            try
+            {
+                var evs = await FetchAdjEventsAsync(sym, null);
+                return (Sym: sym, Evs: (List<AdjEvent>?)evs.Events);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("除权因子落库 {Sym} 拉取失败: {Msg}", sym, e.Message);
+                return (Sym: sym, Evs: (List<AdjEvent>?)null);
+            }
+        }, ct);
+        var all = new List<Dictionary<string, object?>>();
+        var symSet = new HashSet<string>();
+        foreach (var item in enriched)
+        {
+            if (item is not (string Sym, List<AdjEvent> Evs) || Evs is null) continue;
+            symSet.Add(Sym);
+            foreach (var e in Evs)
+            {
+                all.Add(new Dictionary<string, object?>
+                {
+                    ["symbol"] = Sym,
+                    ["trade_date"] = e.Day.ToString("yyyy-MM-dd"),
+                    ["ex_factor"] = e.Ratio,
+                    ["event_status"] = "event",
+                    ["dividend"] = e.Dividend,
+                    ["bonus"] = e.Bonus,
+                    ["allot"] = e.Allot,
+                    ["allot_price"] = e.AllotPrice,
+                    ["prev_close"] = e.PrevClose,
+                });
+            }
+        }
+        if (all.Count == 0)
+        {
+            _logger.LogWarning("除权因子落库: 0 行(全市场拉取失败), 保留旧表");
+            return;
+        }
+        lock (_adjTableLock)
+        {
+            _adjFactorTable = all.Cast<object>().ToList();
+            _adjFactorTableSymbols = symSet;
+            _adjFactorTableLoadedAt = DateTime.UtcNow;
+            WriteAdjFactorDiskCache(all);
+        }
+        _logger.LogInformation("除权因子落库完成: {Rows} 行/{Syms} 只, 耗时 {Sec:F0}s",
+            all.Count, symSet.Count, sw.Elapsed.TotalSeconds);
+    }
+
+    private void WriteAdjFactorDiskCache(List<Dictionary<string, object?>> rows)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_adjFactorDiskPath)!);
+            var json = JsonSerializer.Serialize(rows);
+            File.WriteAllText(_adjFactorDiskPath, json);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning("除权因子表磁盘缓存写入失败(忽略): {Msg}", e.Message);
+        }
+    }
+
+    private void EnsureAdjFactorTable()
+    {
+        if (_adjFactorTable != null) return;
+        lock (_adjTableLock)
+        {
+            if (_adjFactorTable != null) return;
+            try
+            {
+                if (File.Exists(_adjFactorDiskPath))
+                {
+                    var json = File.ReadAllText(_adjFactorDiskPath);
+                    var rows = JsonSerializer.Deserialize<List<Dictionary<string, object?>>>(json);
+                    if (rows is { Count: > 0 })
+                    {
+                        _adjFactorTable = rows.Cast<object>().ToList();
+                        _adjFactorTableSymbols = rows
+                            .Select(r => r.TryGetValue("symbol", out var s) ? s?.ToString() ?? "" : "")
+                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        _adjFactorTableLoadedAt = DateTime.UtcNow;
+                        _logger.LogInformation("除权因子表加载: {Rows} 行/{Syms} 只 (文件时间见磁盘)",
+                            rows.Count, _adjFactorTableSymbols.Count);
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("除权因子表加载失败(将实时拉取): {Msg}", e.Message);
+            }
+        }
+    }
+
+    /// <summary>本地表命中时: 返回该标的区间内的明细行(8 字段契约); 表未覆盖该标的则 null(走实时 fallback)。</summary>
+    private List<object>? GetAdjFactorFromTable(string symbol, DateTime? start, DateTime? end)
+    {
+        EnsureAdjFactorTable();
+        lock (_adjTableLock)
+        {
+            if (_adjFactorTable is null || _adjFactorTableSymbols is null ||
+                !_adjFactorTableSymbols.Contains(symbol))
+            {
+                return null;
+            }
+            var result = new List<object>();
+            foreach (var r in _adjFactorTable)
+            {
+                var d = r as Dictionary<string, object?>;
+                if (d is null || !string.Equals(d.TryGetValue("symbol", out var s) ? s?.ToString() : null, symbol, StringComparison.OrdinalIgnoreCase)) continue;
+                var td = d.TryGetValue("trade_date", out var t) ? t?.ToString() : null;
+                if (td is null) continue;
+                if (start.HasValue && string.CompareOrdinal(td, start.Value.ToString("yyyy-MM-dd")) < 0) continue;
+                if (end.HasValue && string.CompareOrdinal(td, end.Value.ToString("yyyy-MM-dd")) > 0) continue;
+                result.Add(new Dictionary<string, object?>(d)
+                {
+                    ["event_status"] = "event",
+                });
+            }
+            if (result.Count == 0)
+            {
+                // 表覆盖该标的但区间无事件 → no_events 占位(契约: 不返回空数组)
+                result.Add(new Dictionary<string, object?>
+                {
+                    ["symbol"] = symbol,
+                    ["trade_date"] = (string?)null,
+                    ["ex_factor"] = (double?)null,
+                    ["event_status"] = "no_events",
+                });
+            }
+            return result;
+        }
+    }
+
     private async Task<List<object>> GetAdjFactorsOneAsync(string symbol, DateTime? start,
         DateTime? end, CancellationToken ct)
     {
+        // 本地表优先(每日 06:45 定时全市场落库): 命中则毫秒级返回, 不打行情服务器。
+        // 表未覆盖该标的(新上市等)才走实时 fallback(GBBQ+日K, ~1 秒)。
+        var fromTable = GetAdjFactorFromTable(symbol, start, end);
+        if (fromTable is not null)
+        {
+            return fromTable;
+        }
+        _logger.LogInformation("adj_factor {Sym} 本地表未覆盖, 实时拉取", symbol);
         var allEvents = await GetAdjEventsCachedAsync(symbol, start, end, ct);
         // 区间过滤(契约: 每次请求完整返回所给区间内的事件)
         var rows = allEvents
@@ -2620,6 +2830,11 @@ public class MarketDataService : IDisposable
                 trade_date = e.Day.ToString("yyyy-MM-dd"),
                 ex_factor = e.Ratio,
                 event_status = "event",
+                dividend = e.Dividend,
+                bonus = e.Bonus,
+                allot = e.Allot,
+                allot_price = e.AllotPrice,
+                prev_close = e.PrevClose,
             })
             .ToList();
         if (rows.Count == 0)
@@ -2638,7 +2853,8 @@ public class MarketDataService : IDisposable
         string, Lazy<Task<(DateTime Time, DateTime CoveredFrom, List<AdjEvent> Events)>>> _adjCache = new();
     private static readonly TimeSpan AdjCacheTtl = TimeSpan.FromHours(6);
 
-    private sealed record AdjEvent(DateTime Day, double Ratio);
+    private sealed record AdjEvent(DateTime Day, double Ratio,
+        double Dividend, double Bonus, double Allot, double AllotPrice, double PrevClose);
 
     private async Task<List<AdjEvent>> GetAdjEventsCachedAsync(string symbol, DateTime? start,
         DateTime? end, CancellationToken ct)
@@ -2745,7 +2961,9 @@ public class MarketDataService : IDisposable
                             continue;
                         }
                     }
-                    list.Add(new AdjEvent(exd, factor));
+                    list.Add(new AdjEvent(exd, factor,
+                        Math.Round(x.Fenhong / 10.0, 4), Math.Round(x.Songzhuangu / 10.0, 4),
+                        Math.Round(x.Peigu / 10.0, 4), x.Peigujia, p));
                 }
             }
             return (DateTime.UtcNow, coveredFrom, list);

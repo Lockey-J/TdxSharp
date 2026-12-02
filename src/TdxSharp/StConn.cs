@@ -72,7 +72,17 @@ public class StConn : IDisposable
         options.Setup ??= () => Message.Connect();
         options.Heartbeat ??= () => Message.Heart();
         var conn = new TdxConnection(options);
-        await conn.ConnectAsync(hosts, ct);
+        try
+        {
+            await conn.ConnectAsync(hosts, ct);
+        }
+        catch
+        {
+            // 拨号失败必须释放底层连接: TdxConnection 持有 CancellationTokenSource
+            // 与心跳定时器, 不 Dispose 会成为孤儿 socket(2026-12-02 连接泄漏修复)。
+            try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+            throw;
+        }
         return new StConn(conn);
     }
 

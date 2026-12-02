@@ -126,12 +126,24 @@ public class TdxConnection : IDisposable
         try
         {
             await tcp.ConnectAsync(parts[0], int.Parse(parts[1]), ct);
+            // 拨号等待期间上层可能已放弃(Dispose 或取消): 立刻关闭 socket 并抛出。
+            // 漏掉这道守卫会产生"连接建成但无人引用"的孤儿 —— 心跳定时器仍会
+            // 持续保活它, socket 永不超时(2026-12-02 连接数爆炸根因之一)。
+            if (ct.IsCancellationRequested || _lifetime.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(ct);
+            }
             tcp.ReceiveTimeout = _options.TimeoutMs;
             tcp.SendTimeout = _options.TimeoutMs;
             _client = tcp;
             _stream = tcp.GetStream();
             Key = addr;
             Interlocked.Exchange(ref _state, 1);
+            // 竞态兜底: 赋值瞬间被 Dispose 抢先时立即关闭, 不留孤儿
+            if (_lifetime.IsCancellationRequested)
+            {
+                throw new OperationCanceledException();
+            }
 
             // 握手：连接成功后立即发送 setup 帧（持有写锁，完成后才允许业务帧）
             if (_options.Setup != null)

@@ -594,22 +594,6 @@ app.MapGet("/api/realtime_all", async (MarketDataService svc, CancellationToken 
 });
 
 // depth5: 五档盘口
-app.MapGet("/api/gbbq", async (string symbol, MarketDataService svc, CancellationToken ct) =>
-{
-    if (string.IsNullOrWhiteSpace(symbol))
-    {
-        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
-    }
-    try
-    {
-        var data = await svc.GetGbbqXrxDAsync(symbol, ct);
-        return Results.Ok(new { ok = true, data });
-    }
-    catch (Exception e)
-    {
-        return Results.Json(WrapError(e.Message), statusCode: 502);
-    }
-});
 
 app.MapGet("/api/depth5", async (string symbols, MarketDataService svc, CancellationToken ct) =>
 {
@@ -1022,6 +1006,21 @@ _ = Task.Run(async () =>
     catch (Exception e)
     {
         app.Logger.LogWarning("股本 enrich 循环退出: {Msg}", e.Message);
+    }
+});
+
+// 除权因子落库循环（fire-and-forget）: 独立于 enrich 循环(否则 await 永不返回成死代码)。
+// 首轮 150 秒后 + 每日 06:45, 全市场 GBBQ+日K → cache/adj_factor_events.json 落库。
+_ = Task.Run(async () =>
+{
+    try
+    {
+        var svc2 = app.Services.GetRequiredService<MarketDataService>();
+        await svc2.StartAdjFactorSyncLoopAsync(app.Lifetime.ApplicationStopping);
+    }
+    catch (Exception e)
+    {
+        app.Logger.LogWarning("除权因子落库循环启动失败: {Msg}", e.Message);
     }
 });
 
