@@ -1140,21 +1140,59 @@ public class MarketDataService : IDisposable
         };
     }
 
+    /// <summary>
+    /// 分时报价对齐获取: 服务器会跳过无报价标的（新股上市前/长期停牌/退市整理）,
+    /// 响应数可能少于请求数且顺序对不上 — 数量不等时二分拆分递归,
+    /// 定位并剔除被跳过的标的, 返回 (报价序列, 对齐的标的序列)。
+    /// </summary>
+    private async Task<(List<Quote> Quotes, List<string> Matched)> SendQuoteAlignedAsync(
+        string[] codes, CancellationToken ct, int depth = 0)
+    {
+        if (codes.Length == 0)
+        {
+            return (new List<Quote>(), new List<string>());
+        }
+        var resp = await SendAsync(c => c.GetQuoteFlexAsync(codes), ct, useRtPool: true);
+        if (resp.Count == codes.Length)
+        {
+            return (resp, codes.ToList());
+        }
+        // 单只无报价 → 显式跳过; 层级过深也放弃(防御)
+        if (codes.Length == 1 || depth > 7)
+        {
+            _logger.LogWarning("报价对齐: {Codes} 无服务器报价, 跳过", string.Join(",", codes));
+            return (new List<Quote>(), new List<string>());
+        }
+        var mid = codes.Length / 2;
+        var left = await SendQuoteAlignedAsync(codes[..mid], ct, depth + 1);
+        var right = await SendQuoteAlignedAsync(codes[mid..], ct, depth + 1);
+        left.Quotes.AddRange(right.Quotes);
+        left.Matched.AddRange(right.Matched);
+        return (left.Quotes, left.Matched);
+    }
+
     public async Task<List<object>> GetDepth5Async(string[] symbols, CancellationToken ct)
     {
         // 完整 symbol 直传(裸 6 位对 00 开头的沪市指数会错位市场, 同 GetRealtimeAsync)
-        var quotes = await SendAsync(c => c.GetQuoteAsync(symbols), ct);
+        // 服务器跳过无报价标的时二分递归对齐(GetQuoteFlexAsync)
+        var (quotes, matched) = await SendQuoteAlignedAsync(symbols, ct);
+        var quoteByCode = new Dictionary<string, Quote>();
+        for (int i = 0; i < matched.Count && i < quotes.Count; i++)
+        {
+            quoteByCode[matched[i]] = quotes[i];
+        }
         // TSP depth5 契约: 数量单位手, 1 档→5 档排列, timestamp 毫秒 Unix 时间戳
         // (YAML 源层 _normalize_depth_levels 消费 asks/bids 数组对, timestamp 备用)
         var depthTs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
         var list = new List<object>();
-        for (int i = 0; i < quotes.Count && i < symbols.Length; i++)
+        foreach (var kv in quoteByCode)
         {
-            var q = quotes[i];
+            var sym = kv.Key;
+            var q = kv.Value;
             // 顺带写入盘中实时快照缓存（realtime_all 盘中复用, 见其缓存路径）
             lock (_intradayQuotesLock)
             {
-                _intradayQuotes[symbols[i]] = new IntradayQuoteEntry
+                _intradayQuotes[sym] = new IntradayQuoteEntry
                 {
                     Q = q,
                     Ts = DateTime.Now,
@@ -1168,7 +1206,7 @@ public class MarketDataService : IDisposable
                 .Select(v => new[] { v.Price, (double)v.Number }).ToArray();
             list.Add(new
             {
-                symbol = symbols[i],
+                symbol = sym,
                 // YAML 源契约: asks/bids 数组对 (TSP _normalize_depth_levels 消费)
                 asks = askPairs,
                 bids = bidPairs,

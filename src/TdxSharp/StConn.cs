@@ -123,10 +123,21 @@ public class StConn : IDisposable
 
     /// <summary>获取五档报价（对应 Go GetQuote，保持输入顺序）</summary>
     public async Task<QuotesResp> GetQuoteAsync(params string[] codes)
+        => await GetQuoteCoreAsync(codes, strict: true);
+
+    /// <summary>
+    /// 弹性模式: 服务器会跳过无报价标的（新股上市前/长期停牌/退市整理）,
+    /// 响应数可能少于请求数 — strict=false 时返回实际数量, 由调用方
+    /// 二分递归对齐(见 MarketDataService.GetDepth5Async)。
+    /// </summary>
+    public async Task<QuotesResp> GetQuoteFlexAsync(params string[] codes)
+        => await GetQuoteCoreAsync(codes, strict: false);
+
+    private async Task<QuotesResp> GetQuoteCoreAsync(string[] codes, bool strict)
     {
         var f = QuoteMessage.Quote(codes);
         var quotes = await SendAsync<QuotesResp>(f);
-        if (quotes.Count != codes.Length)
+        if (strict && quotes.Count != codes.Length)
         {
             throw new InvalidDataException($"预期{codes.Length}个，实际{quotes.Count}个");
         }
