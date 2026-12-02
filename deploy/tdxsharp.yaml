@@ -121,11 +121,13 @@ datasets:
     start_param: start_time
     end_param: end_time
   full_minute:
-    url: http://192.168.0.22:8090/api/minute
+    # 专用端点（不是 /api/minute）: 只服务当日盘中, 拒绝历史窗口, 改配置时不要指向
+    # /api/minute —— 那会让 full_minute 也能被误用成大窗口同步源。
+    url: http://192.168.0.22:8090/api/full_minute
     method: GET
     # 只服务盘中 MinuteRefreshService(当日 00:00-now 窗口), 历史补齐走 minute 数据集。
     # 该数据集绝不承载大窗口同步, 故 batch 可以放大到分钟级的整轮请求数:
-    # 5600 只 / 100 = 56 请求/轮, 后端 /api/minute 单请求内 64 路并发(GetMinuteAsync),
+    # 5600 只 / 100 = 56 请求/轮, 后端单请求内 64 路并发(GetMinuteAsync),
     # 一轮约 15-25s 覆盖全市场(修复轮幂等覆盖, 不丢K)。
     batch: 100
     rpm: 1200

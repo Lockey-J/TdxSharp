@@ -128,11 +128,11 @@ app.MapGet("/", () => Results.Text("""
                {key:"start_time",label:"开始(可选)",type:"date",val:""},
                {key:"end_time",label:"结束(可选)",type:"date",val:""},
                {key:"count",label:"尾N根(可选)",type:"number",val:""}]},
-      {group:"行情数据", name:"全量分钟 full_minute", desc:"TSP full_minute 数据集同款：批量代码 + 当日窗口，count 只留尾 N 根（盘中增量轮）；盘后当日无成交返回空属正常", path:"/api/minute",
+      {group:"行情数据", name:"全量分钟 full_minute", desc:"TSP full_minute 数据集专用端点：仅当日、批量代码；count 只留尾 N 根（增量轮），不传=全天 240 根（修复轮）", path:"/api/full_minute",
        params:[{key:"symbol",label:"代码(批量逗号分隔)",val:"600519.SH,000001.SZ,300750.SZ",w:300},
-               {key:"date",label:"日期(可选)",type:"date",val:""},
-               {key:"start_time",label:"窗口起(可选)",type:"date",val:""},
-               {key:"end_time",label:"窗口终(可选)",type:"date",val:""},
+               {key:"date",label:"日期(仅今日)",type:"date",val:""},
+               {key:"start_time",label:"窗口起(今日)",type:"date",val:""},
+               {key:"end_time",label:"窗口终(今日)",type:"date",val:""},
                {key:"count",label:"尾N根(可选)",type:"number",val:"3"}]},
       {group:"行情数据", name:"分时图 history_minute", desc:"价格快照序列（非 OHLC）；日期为空取当日", path:"/api/history_minute",
        params:[{key:"symbols",label:"代码",val:"600519.SH"},
@@ -643,6 +643,59 @@ app.MapGet("/api/minute", async (string symbol, DateTime? date, DateTime? start_
             st = date;
         }
         var data = await svc.GetMinuteAsync(symbol, date, st, et, ct, count);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
+// full_minute: 全量分钟 —— TSP `full_minute` 数据集的专用端点（当日盘中专用）
+//
+// 与 /api/minute 的差别只在语义收敛, 数据通路完全一致:
+//   1) 只接受当日: 修复轮/增量轮传的都是当日窗口(00:00-now), 历史补齐走 /api/minute,
+//      避免 full_minute 数据集被误配成大窗口同步源 (一次传 15 交易日会拖长单请求);
+//   2) count 显式可选: 增量轮传 count=3 → 每只尾 3 根 (240 行 → 3 行);
+//      不传 = 全天 240 根 (修复轮幂等覆盖用)。
+// 参数与 TSP yaml 对齐: symbols_param=symbol, start_param=start_time, end_param=end_time。
+app.MapGet("/api/full_minute", async (string symbol, DateTime? date,
+    DateTime? start_time, DateTime? end_time, int? count,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+
+    var today = DateTime.Today;
+    var st = start_time;
+    var et = end_time;
+    if (st.HasValue || et.HasValue)
+    {
+        var s = (st ?? et)!.Value.Date;
+        var e = (et ?? st)!.Value.Date;
+        if (s > e)
+        {
+            (s, e) = (e, s);
+        }
+        if (s < today || e > today)
+        {
+            return Results.Json(WrapError(
+                $"full_minute 仅服务当日({today:yyyy-MM-dd})，历史窗口请用 /api/minute"),
+                statusCode: 400);
+        }
+    }
+    else if (date.HasValue && date.Value.Date != today)
+    {
+        return Results.Json(WrapError(
+            $"full_minute 仅服务当日({today:yyyy-MM-dd})，历史日期请用 /api/minute"),
+            statusCode: 400);
+    }
+
+    try
+    {
+        var data = await svc.GetMinuteAsync(symbol, date ?? today, st, et, ct, count);
         return Results.Ok(Wrap(data));
     }
     catch (Exception e)

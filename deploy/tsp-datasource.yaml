@@ -97,7 +97,8 @@ datasets:
     start_param: start_time
     end_param: end_time
   full_minute:
-    url: http://192.168.0.22:8090/api/minute
+    # 专用端点(仅当日); 上线实际使用 deploy/tdxsharp.yaml, 本文件是导入模板
+    url: http://192.168.0.22:8090/api/full_minute
     method: GET
     batch: 1
     rpm: 300
