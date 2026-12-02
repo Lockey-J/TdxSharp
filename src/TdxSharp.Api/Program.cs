@@ -110,7 +110,7 @@ app.MapGet("/", () => Results.Text("""
       <nav class="nav" id="nav"></nav>
     </header>
     <main id="sections"></main>
-    <footer>提示：realtime_all 为全市场快照（约 30-90 秒，60 秒缓存）；minute/history_minute 日期为空取当日；financial 支持五表选择与 latest 参数；非交易日返回空数组。</footer>
+    <footer>提示：realtime_all 为全市场快照（约 30-90 秒，60 秒缓存）；minute/history_minute 日期为空取当日；count 为每只取末尾 N 根（full_minute 增量轮用）；financial 支持五表选择与 latest 参数；非交易日返回空数组。</footer>
     <script>
     const EP = [
       // —— 行情数据 ——
@@ -122,11 +122,18 @@ app.MapGet("/", () => Results.Text("""
        params:[{key:"symbol",label:"代码",val:"600519.SH"},
                {key:"start_time",label:"开始日期(可选)",type:"date",val:""},
                {key:"end_time",label:"结束日期(可选)",type:"date",val:""}]},
-      {group:"行情数据", name:"1 分钟线 minute", desc:"分笔合成 OHLC；日期为空取当日，也支持起止区间", path:"/api/minute",
+      {group:"行情数据", name:"1 分钟线 minute", desc:"分笔合成 OHLC；日期为空取当日，也支持起止区间；count 只留尾 N 根", path:"/api/minute",
        params:[{key:"symbol",label:"代码",val:"600519.SH"},
                {key:"date",label:"日期(可选)",type:"date",val:""},
                {key:"start_time",label:"开始(可选)",type:"date",val:""},
-               {key:"end_time",label:"结束(可选)",type:"date",val:""}]},
+               {key:"end_time",label:"结束(可选)",type:"date",val:""},
+               {key:"count",label:"尾N根(可选)",type:"number",val:""}]},
+      {group:"行情数据", name:"全量分钟 full_minute", desc:"TSP full_minute 数据集同款：批量代码 + 当日窗口，count 只留尾 N 根（盘中增量轮）；盘后当日无成交返回空属正常", path:"/api/minute",
+       params:[{key:"symbol",label:"代码(批量逗号分隔)",val:"600519.SH,000001.SZ,300750.SZ",w:300},
+               {key:"date",label:"日期(可选)",type:"date",val:""},
+               {key:"start_time",label:"窗口起(可选)",type:"date",val:""},
+               {key:"end_time",label:"窗口终(可选)",type:"date",val:""},
+               {key:"count",label:"尾N根(可选)",type:"number",val:"3"}]},
       {group:"行情数据", name:"分时图 history_minute", desc:"价格快照序列（非 OHLC）；日期为空取当日", path:"/api/history_minute",
        params:[{key:"symbols",label:"代码",val:"600519.SH"},
                {key:"date",label:"日期(可选)",type:"date",val:""}]},
@@ -616,8 +623,9 @@ app.MapGet("/api/depth5", async (string symbols, MarketDataService svc, Cancella
 // TSP YAML 源参数名映射: start_param=date, end_param=end。
 // end 是 end_time 的别名——缺了它窗口终点绑定不上, 窗口模式退化为 date 单日模式,
 // 曾导致"5 天同步只有窗口第一天落盘"。
+// count: 每只只返回末尾 N 根(TSP full_minute 增量轮用, 传输量从 240 行降到 N 行)。
 app.MapGet("/api/minute", async (string symbol, DateTime? date, DateTime? start_time, DateTime? end_time,
-    DateTime? end, DateTime? start,
+    DateTime? end, DateTime? start, int? count,
     MarketDataService svc, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(symbol))
@@ -634,7 +642,7 @@ app.MapGet("/api/minute", async (string symbol, DateTime? date, DateTime? start_
         {
             st = date;
         }
-        var data = await svc.GetMinuteAsync(symbol, date, st, et, ct);
+        var data = await svc.GetMinuteAsync(symbol, date, st, et, ct, count);
         return Results.Ok(Wrap(data));
     }
     catch (Exception e)

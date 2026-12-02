@@ -52,6 +52,9 @@ datasets:
     rpm: 200
     timeout: 60.0
     response_path: data
+    # TdxSharp 的 change_pct/amplitude/turnover_rate 都是**小数制**(0.0235 = 2.35%);
+    # 不声明时 TSP 会把 amplitude/turnover_rate fail-closed 置 null(交下游重算)。
+    pct_unit: decimal
     field_map:
       symbol: symbol
       name: name
@@ -120,11 +123,12 @@ datasets:
   full_minute:
     url: http://192.168.0.22:8090/api/minute
     method: GET
-    batch: 1
-    # 大窗口同步(单股 15-21 交易日逐日分时)单请求可达 10-30s, 60s 必超时(ReadTimeout);
-    # 180s 保超时。rpm 100(0.6s/请求)曾是主要瓶颈 —— 后端节流放开后实测 941 日请求/s
-    # 零空帧零失败, 故提到 600(0.1s/请求), 全量同步约 6 倍提速。
-    rpm: 600
+    # 只服务盘中 MinuteRefreshService(当日 00:00-now 窗口), 历史补齐走 minute 数据集。
+    # 该数据集绝不承载大窗口同步, 故 batch 可以放大到分钟级的整轮请求数:
+    # 5600 只 / 100 = 56 请求/轮, 后端 /api/minute 单请求内 64 路并发(GetMinuteAsync),
+    # 一轮约 15-25s 覆盖全市场(修复轮幂等覆盖, 不丢K)。
+    batch: 100
+    rpm: 1200
     timeout: 180.0
     response_path: data
     field_map:

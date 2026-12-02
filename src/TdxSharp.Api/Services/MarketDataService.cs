@@ -18,12 +18,13 @@ public class MarketDataService : IDisposable
     // 单服务器策略（2026-11-25 按需求去除多行情服务器轮询）。
     // 请求 round-robin 轮询分发。默认 50 并发连接（2026-11-25 压测验证:
     // 50 连接单服务器 311 req/s = 24902 标的/秒零限流, 实时快照接口容量富余）。
-    // 可用环境变量调整: TDX_POOL_SIZE（总连接数, 1~200）、TDX_POOL_PER_HOST（每台上限）。
+    // 可用环境变量调整: TDX_POOL_SIZE（总连接数, 1~400）、TDX_POOL_PER_HOST（每台上限）。
     // 2026-11-26 按需求改回多台分布: 4 台 x 每台 40 = 160 连接（单台 TDX 登录会话
     // 上限实测约 50, 每台 40 安全; slot 按组映射服务器, DialHostsAsync 保留故障回退）。
+    // 2026-12-03 上限 200→400: 支撑 PER_HOST=8 时 40 台 x 8 = 320 连接。
     private static readonly int PoolSize = Math.Clamp(
         int.TryParse(Environment.GetEnvironmentVariable("TDX_POOL_SIZE"), out var n) && n > 0 ? n : 160,
-        1, 200);
+        1, 400);
     private static readonly int PerHost = Math.Clamp(
         int.TryParse(Environment.GetEnvironmentVariable("TDX_POOL_PER_HOST"), out var ph) && ph > 0 ? ph : 40,
         1, 45);
@@ -1260,17 +1261,54 @@ public class MarketDataService : IDisposable
 
     // ---------- minute ----------
 
+    /// <param name="count">
+    /// 每只股票只返回末尾 N 根(按时间升序的尾部), null/&lt;=0 表示全部。
+    /// 供 TSP 的 get_intraday_latest 增量轮使用: 当日窗口仍按全天取数并写缓存,
+    /// 只是响应裁剪到末尾 N 根, 传输/落盘量降两个数量级(240 行 → 3 行)。
+    /// </param>
     public async Task<List<object>> GetMinuteAsync(string symbolsParam, DateTime? date,
-        DateTime? startTime, DateTime? endTime, CancellationToken ct)
+        DateTime? startTime, DateTime? endTime, CancellationToken ct, int? count = null)
     {
         var list = new List<object>();
         var symbols = symbolsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var allFromCache = symbols.Length > 0;
-        foreach (var symbol in symbols)
+        if (symbols.Length == 0)
         {
-            var (rows, fromCache) = await GetMinuteOneAsync(symbol, date, startTime, endTime, ct);
-            list.AddRange(rows);
-            allFromCache &= fromCache;
+            return list;
+        }
+        // 逐只串行是 TSP full_minute 单请求 10-30s 的根因 (batch 40 = 40 次上游往返)。
+        // 行情服务器无限速 (2026-12-03 压测 880 req/s 零失败), 改有界并行:
+        // 单批 40 只约 0.3-0.9s, 受 MinuteFanout(TDX_MINUTE_FANOUT, 默认 16) 约束。
+        var results = new (List<object> Rows, bool FromCache)[symbols.Length];
+        var gate = new SemaphoreSlim(Math.Min(symbols.Length, MinuteFanout));
+        await Task.WhenAll(symbols.Select(async (symbol, i) =>
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                results[i] = await GetMinuteOneAsync(symbol, date, startTime, endTime, ct);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }));
+        var allFromCache = true;
+        // count: 每只取末尾 N 根(非全局截断), 增量轮 240 行 → count 行
+        var tail = count is > 0 ? count.Value : 0;
+        foreach (var r in results)
+        {
+            if (r.Rows is { Count: > 0 })
+            {
+                if (tail > 0 && r.Rows.Count > tail)
+                {
+                    list.AddRange(r.Rows.Skip(r.Rows.Count - tail));
+                }
+                else
+                {
+                    list.AddRange(r.Rows);
+                }
+            }
+            allFromCache &= r.FromCache;
         }
 
         // 修复轮顺带写盘中实时缓存(2026-11-27 修正): 整次调用只发 **1 次**批量 quote。
@@ -1487,7 +1525,7 @@ public class MarketDataService : IDisposable
                     {
                         var (code, _) = ParseSymbol(sym);
                         var rows = await GetMinuteForDay(sym, code, DateTime.Today, ct);
-                        if (rows.Count > 0)
+                        if (rows.Count > 0 && MinuteCacheEnabled)
                         {
                             lock (_minuteCacheLock)
                             {
@@ -1530,6 +1568,21 @@ public class MarketDataService : IDisposable
     private readonly Dictionary<string, MinuteCacheEntry> _minuteCache = new();
     private readonly object _minuteCacheLock = new();
     private const int MinuteCacheMax = 3000;
+    /// <summary>
+    /// 分钟缓存总开关: TDX_MINUTE_CACHE=0 时完全绕过(不读不写), 用于压测测真实上游吞吐。
+    /// 默认开启。关闭后 GetMinuteOneAsync 的 cacheable 恒 false, 也不会污染缓存。
+    /// </summary>
+    private static readonly bool MinuteCacheEnabled =
+        !string.Equals(Environment.GetEnvironmentVariable("TDX_MINUTE_CACHE"), "0", StringComparison.Ordinal);
+
+    /// <summary>
+    /// /api/minute 单次请求内的标的并发上限。TSP 的 minute/full_minute 数据集一次传
+    /// 多只(symbol 逗号串), 原实现逐只串行 → batch 40 等于 40 次上游往返(10-30s)。
+    /// 行情服务器无限速(2026-12-03 实测 880 req/s 零失败), 改为有界并行。
+    /// </summary>
+    private static readonly int MinuteFanout = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_MINUTE_FANOUT"), out var mf) && mf > 0 ? mf : 64,
+        1, 160);
     /// <summary>当日分钟缓存 TTL(ms), 默认 8s(>修复轮 3s/7.5s 间隔); env TDX_MINUTE_TODAY_TTL_MS 可调, 下限 1000</summary>
     private static readonly int _minuteTodayTtlMs =
         int.TryParse(Environment.GetEnvironmentVariable("TDX_MINUTE_TODAY_TTL_MS"), out var ttlMs) && ttlMs >= 1000
@@ -1667,7 +1720,7 @@ public class MarketDataService : IDisposable
         // 曾因 TTL 2.5s < 3s 导致修复轮 100% 冷取(~800ms/次, 2026-11-27 修正)。
         // 分钟 K 本身 60s 一根, 默认 8s 数据年龄无影响; env TDX_MINUTE_TODAY_TTL_MS 可调。
         // 历史 24h(数据不变)。
-        var cacheable = date.HasValue && !startTime.HasValue && !endTime.HasValue;
+        var cacheable = MinuteCacheEnabled && date.HasValue && !startTime.HasValue && !endTime.HasValue;
         // 盘中当日: 快照扫描聚合器优先(数据年龄 ≤ 扫描周期 ~2s, 零 RTT)——
         // TSP 3s 修复轮直接命中, 全市场 2s 级覆盖; 聚合器无该股(停牌/扫描失败)
         // 才回退缓存/分笔合成路径。
