@@ -1171,6 +1171,32 @@ public class MarketDataService : IDisposable
         return (left.Quotes, left.Matched);
     }
 
+    /// <summary>
+    /// 个股分红/除权除息事件（Gbbq 类别 1）：供股息率/股利支付率/分红次数因子使用。
+    /// fenhong_per_10 = 每 10 股派息(元), per_share_div = 每股派息(元)。
+    /// </summary>
+    public async Task<List<object>> GetGbbqXrxDAsync(string symbol, CancellationToken ct)
+    {
+        var (code, _) = ParseSymbol(symbol);
+        var gbbq = await SendAsync(c => c.GetGbbqAsync(code, CancellationToken.None), ct, timeoutSec: 60);
+        var result = new List<object>();
+        foreach (var g in gbbq.List.Where(g => g.IsXRXD()).OrderBy(g => g.Time))
+        {
+            var x = g.XrxD();
+            result.Add(new
+            {
+                symbol,
+                date = x.Time.Date.ToString("yyyy-MM-dd"),
+                fenhong_per_10 = x.Fenhong,
+                per_share_div = Math.Round(x.Fenhong / 10.0, 4),
+                songzhuangu = x.Songzhuangu,
+                peigu = x.Peigu,
+                peigujia = x.Peigujia,
+            });
+        }
+        return result;
+    }
+
     public async Task<List<object>> GetDepth5Async(string[] symbols, CancellationToken ct)
     {
         // 完整 symbol 直传(裸 6 位对 00 开头的沪市指数会错位市场, 同 GetRealtimeAsync)

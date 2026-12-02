@@ -594,6 +594,23 @@ app.MapGet("/api/realtime_all", async (MarketDataService svc, CancellationToken 
 });
 
 // depth5: 五档盘口
+app.MapGet("/api/gbbq", async (string symbol, MarketDataService svc, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(symbol))
+    {
+        return Results.Json(WrapError("缺少 symbol"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.GetGbbqXrxDAsync(symbol, ct);
+        return Results.Ok(new { ok = true, data });
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
 app.MapGet("/api/depth5", async (string symbols, MarketDataService svc, CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(symbols))
