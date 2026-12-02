@@ -2672,19 +2672,28 @@ public class MarketDataService : IDisposable
             return;
         }
         _logger.LogInformation("除权因子落库开始: {Count} 只", symbols.Count);
-        var enriched = await SendParallelAsync(symbols.ToArray(), async (conn, sym, token) =>
+        // 分批限并发: GBBQ 是全历史大包(单标的数百 KB~数 MB), 一次性 160 路并发
+        // 会被行情服务器判定为异常会话并整批踢连接, 触发连接池反复重建(2026-12-02
+        // 实测落库 5 分钟重建 10 余轮)。32 路/批(每台服务器 8 路)平稳且总耗时可控。
+        const int AdjBatchSize = 32;
+        var enriched = new List<object>(symbols.Count);
+        foreach (var chunk in symbols.Chunk(AdjBatchSize))
         {
-            try
+            var part = await SendParallelAsync(chunk, async (conn, sym, token) =>
             {
-                var evs = await FetchAdjEventsAsync(sym, null);
-                return (Sym: sym, Evs: (List<AdjEvent>?)evs.Events);
-            }
-            catch (Exception e)
-            {
-                _logger.LogWarning("除权因子落库 {Sym} 拉取失败: {Msg}", sym, e.Message);
-                return (Sym: sym, Evs: (List<AdjEvent>?)null);
-            }
-        }, ct);
+                try
+                {
+                    var evs = await FetchAdjEventsAsync(sym, null);
+                    return (Sym: sym, Evs: (List<AdjEvent>?)evs.Events);
+                }
+                catch (Exception e)
+                {
+                    _logger.LogWarning("除权因子落库 {Sym} 拉取失败: {Msg}", sym, e.Message);
+                    return (Sym: sym, Evs: (List<AdjEvent>?)null);
+                }
+            }, ct);
+            enriched.AddRange(part);
+        }
         var all = new List<Dictionary<string, object?>>();
         var symSet = new HashSet<string>();
         foreach (var item in enriched)

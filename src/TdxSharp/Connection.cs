@@ -46,6 +46,18 @@ public class TdxConnection : IDisposable
     private Timer? _heartbeatTimer;
     private long _state; // 0=closed 1=connected 2=reconnecting
 
+    /// <summary>
+    /// 连接代际：每次成功建连 +1。读循环携带自己的代际号，退出时仅当仍是
+    /// 当前代际才有权清理连接状态 —— 旧代际的读循环(被新连接取代后才退出)
+    /// 若也去清理，会关掉刚建成的新 socket 并触发并发重连，形成
+    /// "建连→覆盖→旧循环清理→再重建" 的往复，被覆盖的 socket 无人关闭
+    /// (2026-12-02 连接数爆增至 2214 的根因)。
+    /// </summary>
+    private int _gen;
+
+    /// <summary>重连单飞标志：保证同一时刻只有一个 ReconnectAsync 在拨号</summary>
+    private int _reconnecting;
+
     /// <summary>当前连接地址</summary>
     public string? Key { get; private set; }
 
@@ -135,10 +147,21 @@ public class TdxConnection : IDisposable
             }
             tcp.ReceiveTimeout = _options.TimeoutMs;
             tcp.SendTimeout = _options.TimeoutMs;
-            _client = tcp;
-            _stream = tcp.GetStream();
+
+            // 接管式覆盖：旧 client 必须显式关闭。直接 `_client = tcp` 会让旧 socket
+            // 失去唯一引用但句柄仍打开（无心跳、无读循环、永不超时），实测累积
+            // 2000+ 条 ESTAB 空连接(Recv-Q/Send-Q 全 0, bytes_sent 仅握手帧)。
+            var old = Interlocked.Exchange(ref _client, tcp);
+            var stream = tcp.GetStream();
+            _stream = stream;
             Key = addr;
+            // 代际 +1：作废所有在途读循环的清理权
+            var gen = Interlocked.Increment(ref _gen);
             Interlocked.Exchange(ref _state, 1);
+            if (old != null && !ReferenceEquals(old, tcp))
+            {
+                try { old.Dispose(); } catch { /* 忽略旧连接释放异常 */ }
+            }
             // 竞态兜底: 赋值瞬间被 Dispose 抢先时立即关闭, 不留孤儿
             if (_lifetime.IsCancellationRequested)
             {
@@ -152,15 +175,18 @@ public class TdxConnection : IDisposable
                 // 等待握手响应（不关联等待者，读取循环会解码并丢弃）
             }
 
-            // 启动读取循环与心跳
-            _readLoop = Task.Run(() => ReadLoopAsync(_lifetime.Token), _lifetime.Token);
+            // 启动读取循环与心跳（读循环绑定本次 stream 快照与代际号）
+            _readLoop = Task.Run(() => ReadLoopAsync(gen, stream, _lifetime.Token), _lifetime.Token);
             StartHeartbeat();
         }
         catch
         {
             tcp.Dispose();
-            _client = null;
-            _stream = null;
+            // 只在仍持有本次 tcp 时才清空字段，避免把并发建成的新连接抹掉
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _client, null, tcp), tcp))
+            {
+                _stream = null;
+            }
             Interlocked.Exchange(ref _state, 0);
             throw;
         }
@@ -185,7 +211,13 @@ public class TdxConnection : IDisposable
                 await _writeLock.WaitAsync(_lifetime.Token);
                 try
                 {
-                    await _stream!.WriteAsync(_options.Heartbeat().ToBytes(),
+                    // 快照读取: 心跳期间连接可能被接管/关闭, 用字段会写到新连接的流上
+                    var stream = _stream;
+                    if (stream == null)
+                    {
+                        return;
+                    }
+                    await stream.WriteAsync(_options.Heartbeat().ToBytes(),
                         _lifetime.Token);
                 }
                 finally
@@ -225,7 +257,10 @@ public class TdxConnection : IDisposable
             await _writeLock.WaitAsync(timeoutCts.Token);
             try
             {
-                await _stream!.WriteAsync(bytes, timeoutCts.Token);
+                // 连接已断开时 stream 为 null: 抛 IOException 而非 NRE,
+                // 让上层能按"节点踢连接"走毒化重建而不是静默失败。
+                var stream = _stream ?? throw new IOException("连接已断开");
+                await stream.WriteAsync(bytes, timeoutCts.Token);
             }
             finally
             {
@@ -249,14 +284,17 @@ public class TdxConnection : IDisposable
     private readonly ConcurrentDictionary<uint, object> Cache = new();
 
     /// <summary>读取循环：分包 → 解码 → 唤醒等待者（对应 Go handleMessage）</summary>
-    private async Task ReadLoopAsync(CancellationToken ct)
+    /// <remarks>
+    /// 必须绑定自己的 stream 快照与代际号：共用 <c>_stream</c> 字段会让旧读循环
+    /// 读到新连接的流（两个循环抢同一 socket 导致协议失步），退出时也会误清理新连接。
+    /// </remarks>
+    private async Task ReadLoopAsync(int gen, NetworkStream stream, CancellationToken ct)
     {
-        var buffer = new MemoryStream();
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                var raw = await Response.ReadFromAsync(_stream!, ct);
+                var raw = await Response.ReadFromAsync(stream, ct);
                 HandleMessage(raw);
             }
             catch (OperationCanceledException)
@@ -268,7 +306,7 @@ public class TdxConnection : IDisposable
                 break; // 连接断开
             }
         }
-        OnDisconnected();
+        OnDisconnected(gen);
     }
 
     /// <summary>处理一帧完整响应字节</summary>
@@ -313,8 +351,14 @@ public class TdxConnection : IDisposable
         (resp, _) => resp;
 
     /// <summary>断线处理：清理等待者，按需重连</summary>
-    private void OnDisconnected()
+    private void OnDisconnected(int gen)
     {
+        // 代际校验：旧读循环(被新连接取代后才退出)不得清理当前连接状态，
+        // 否则会把刚建成的新 socket 关掉并触发并发重连，形成建连/覆盖死循环。
+        if (gen != Volatile.Read(ref _gen))
+        {
+            return;
+        }
         var prev = Interlocked.Exchange(ref _state, 0);
         foreach (var kv in _pending)
         {
@@ -331,7 +375,10 @@ public class TdxConnection : IDisposable
         {
             Disconnected?.Invoke(Key);
         }
-        if (_options.Redial && !_lifetime.IsCancellationRequested && Key != null)
+        // 重连单飞：并发触发的多个 OnDisconnected 只允许启动一个重连任务，
+        // 否则多个 ConnectOneAsync 并发覆盖 _client 会互相产生孤儿 socket。
+        if (_options.Redial && !_lifetime.IsCancellationRequested && Key != null
+            && Interlocked.CompareExchange(ref _reconnecting, 1, 0) == 0)
         {
             Interlocked.Exchange(ref _state, 2);
             _ = ReconnectAsync();
@@ -341,27 +388,35 @@ public class TdxConnection : IDisposable
     /// <summary>后台重连（对应 Go SetRedial）：按完整候选列表遍历，不再钉死单一地址</summary>
     private async Task ReconnectAsync()
     {
-        while (_options.Redial && !_lifetime.IsCancellationRequested && !Connected)
+        try
         {
-            try
+            while (_options.Redial && !_lifetime.IsCancellationRequested && !Connected)
             {
-                await Task.Delay(3000, _lifetime.Token);
-                if (_addrs is { Length: > 0 })
+                try
                 {
-                    await ConnectAsync(_addrs, _lifetime.Token);
+                    await Task.Delay(3000, _lifetime.Token);
+                    if (_addrs is { Length: > 0 })
+                    {
+                        await ConnectAsync(_addrs, _lifetime.Token);
+                    }
+                    else
+                    {
+                        await ConnectOneAsync(Key!, _lifetime.Token);
+                    }
+                    Interlocked.Exchange(ref _state, 1);
+                    Reconnected?.Invoke(Key);
+                    return;
                 }
-                else
+                catch
                 {
-                    await ConnectOneAsync(Key!, _lifetime.Token);
+                    // 继续重试
                 }
-                Interlocked.Exchange(ref _state, 1);
-                Reconnected?.Invoke(Key);
-                return;
             }
-            catch
-            {
-                // 继续重试
-            }
+        }
+        finally
+        {
+            // 释放单飞标志，允许下次断线再次重连
+            Interlocked.Exchange(ref _reconnecting, 0);
         }
     }
 
@@ -371,7 +426,8 @@ public class TdxConnection : IDisposable
         await _writeLock.WaitAsync(ct);
         try
         {
-            await _stream!.WriteAsync(data, ct);
+            var stream = _stream ?? throw new IOException("连接已断开");
+            await stream.WriteAsync(data, ct);
         }
         finally
         {
@@ -382,11 +438,14 @@ public class TdxConnection : IDisposable
     /// <summary>关闭连接，取消重连（对应 Go Close）</summary>
     public void Dispose()
     {
+        // 代际 +1：作废所有在途读循环的清理权，避免它们退出时反而触发重连
+        Interlocked.Increment(ref _gen);
         _lifetime.Cancel();
         _heartbeatTimer?.Dispose();
         Interlocked.Exchange(ref _state, 0);
-        _client?.Dispose();
-        _client = null;
+        // 原子摘除后再关闭：并发 ConnectOneAsync 接管时不会重复/漏关
+        var client = Interlocked.Exchange(ref _client, null);
+        try { client?.Dispose(); } catch { /* 忽略释放异常 */ }
         _stream = null;
         _writeLock.Dispose();
     }
