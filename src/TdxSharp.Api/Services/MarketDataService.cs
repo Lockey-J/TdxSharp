@@ -2611,6 +2611,14 @@ public class MarketDataService : IDisposable
         AppContext.BaseDirectory, "cache", "adj_factor_events.json");
     private List<object>? _adjFactorTable;
     private HashSet<string>? _adjFactorTableSymbols;
+
+    /// <summary>
+    /// 已扫描标的集合（含"扫描过但无除权事件"的标的）。
+    /// 只靠 <see cref="_adjFactorTableSymbols"/>（有事件行）判定覆盖会导致从未分红
+    /// 送股的标的每次请求都被判成"本地表未覆盖"而回源实时拉取，读表提速对该批
+    /// 标的完全失效（2026-12-02 实测 TSP 全量拉取时有整批标的回源）。
+    /// </summary>
+    private HashSet<string> _adjFactorScannedSymbols = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _adjFactorTableLoadedAt = DateTime.MinValue;
     private readonly object _adjTableLock = new();
 
@@ -2695,11 +2703,16 @@ public class MarketDataService : IDisposable
             enriched.AddRange(part);
         }
         var all = new List<Dictionary<string, object?>>();
-        var symSet = new HashSet<string>();
+        var symSet = new HashSet<string>();                                    // 有事件的标的
+        var scanned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);    // 拉取成功(含零事件)
         foreach (var item in enriched)
         {
             if (item is not (string Sym, List<AdjEvent> Evs) || Evs is null) continue;
-            symSet.Add(Sym);
+            scanned.Add(Sym);
+            if (Evs.Count > 0)
+            {
+                symSet.Add(Sym);
+            }
             foreach (var e in Evs)
             {
                 all.Add(new Dictionary<string, object?>
@@ -2725,20 +2738,33 @@ public class MarketDataService : IDisposable
         {
             _adjFactorTable = all.Cast<object>().ToList();
             _adjFactorTableSymbols = symSet;
+            _adjFactorScannedSymbols = scanned;
             _adjFactorTableLoadedAt = DateTime.UtcNow;
-            WriteAdjFactorDiskCache(all);
+            WriteAdjFactorDiskCache(all, scanned);
         }
-        _logger.LogInformation("除权因子落库完成: {Rows} 行/{Syms} 只, 耗时 {Sec:F0}s",
-            all.Count, symSet.Count, sw.Elapsed.TotalSeconds);
+        _logger.LogInformation("除权因子落库完成: {Rows} 行/{Syms} 只(扫描 {Scanned} 只), 耗时 {Sec:F0}s",
+            all.Count, symSet.Count, scanned.Count, sw.Elapsed.TotalSeconds);
     }
 
-    private void WriteAdjFactorDiskCache(List<Dictionary<string, object?>> rows)
+    private void WriteAdjFactorDiskCache(List<Dictionary<string, object?>> rows, HashSet<string> scanned)
     {
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_adjFactorDiskPath)!);
-            var json = JsonSerializer.Serialize(rows);
-            File.WriteAllText(_adjFactorDiskPath, json);
+            // v2: 额外记录"已扫描标的"(含零事件)。旧格式只存事件行, 无法区分
+            // "该股从未分红" 与 "该股没拉过", 导致零事件标的每次请求都回源。
+            var doc = new Dictionary<string, object?>
+            {
+                ["version"] = 2,
+                ["updated"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                ["scanned"] = scanned.OrderBy(s => s, StringComparer.Ordinal).ToList(),
+                ["rows"] = rows,
+            };
+            var json = JsonSerializer.Serialize(doc);
+            // 先写临时文件再原子替换: 避免写一半被重启打断, 留下半截 JSON 导致加载失败
+            var tmp = _adjFactorDiskPath + ".tmp";
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, _adjFactorDiskPath, overwrite: true);
         }
         catch (Exception e)
         {
@@ -2757,16 +2783,43 @@ public class MarketDataService : IDisposable
                 if (File.Exists(_adjFactorDiskPath))
                 {
                     var json = File.ReadAllText(_adjFactorDiskPath);
-                    var rows = JsonSerializer.Deserialize<List<Dictionary<string, object?>>>(json);
+                    List<Dictionary<string, object?>>? rows = null;
+                    var scanned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    using (var doc = JsonDocument.Parse(json))
+                    {
+                        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                        {
+                            // v1 旧文件: 纯事件行数组, 无 scanned(降级为"有事件=已扫描")
+                            rows = JsonSerializer.Deserialize<List<Dictionary<string, object?>>>(json);
+                        }
+                        else if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                        {
+                            if (doc.RootElement.TryGetProperty("rows", out var rowsEl))
+                            {
+                                rows = JsonSerializer.Deserialize<List<Dictionary<string, object?>>>(rowsEl.GetRawText());
+                            }
+                            if (doc.RootElement.TryGetProperty("scanned", out var scEl))
+                            {
+                                var list = JsonSerializer.Deserialize<List<string>>(scEl.GetRawText());
+                                if (list is { Count: > 0 })
+                                {
+                                    scanned = list.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                                }
+                            }
+                        }
+                    }
                     if (rows is { Count: > 0 })
                     {
-                        _adjFactorTable = rows.Cast<object>().ToList();
-                        _adjFactorTableSymbols = rows
+                        var syms = rows
                             .Select(r => r.TryGetValue("symbol", out var s) ? s?.ToString() ?? "" : "")
                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        _adjFactorTable = rows.Cast<object>().ToList();
+                        _adjFactorTableSymbols = syms;
+                        // v1 文件无 scanned 时退化为"有事件标的", 保持旧行为
+                        _adjFactorScannedSymbols = scanned.Count > 0 ? scanned : syms;
                         _adjFactorTableLoadedAt = DateTime.UtcNow;
-                        _logger.LogInformation("除权因子表加载: {Rows} 行/{Syms} 只 (文件时间见磁盘)",
-                            rows.Count, _adjFactorTableSymbols.Count);
+                        _logger.LogInformation("除权因子表加载: {Rows} 行/{Syms} 只 (已扫描 {Scanned} 只)",
+                            rows.Count, syms.Count, _adjFactorScannedSymbols.Count);
                     }
                 }
             }
@@ -2783,8 +2836,8 @@ public class MarketDataService : IDisposable
         EnsureAdjFactorTable();
         lock (_adjTableLock)
         {
-            if (_adjFactorTable is null || _adjFactorTableSymbols is null ||
-                !_adjFactorTableSymbols.Contains(symbol))
+            // 覆盖判定用"已扫描"集合: 扫描过但无事件 → 返回 no_events 占位, 不回源
+            if (_adjFactorTable is null || !_adjFactorScannedSymbols.Contains(symbol))
             {
                 return null;
             }
@@ -2820,6 +2873,23 @@ public class MarketDataService : IDisposable
     private async Task<List<object>> GetAdjFactorsOneAsync(string symbol, DateTime? start,
         DateTime? end, CancellationToken ct)
     {
+        // 畸形标的(如空代码 ".SZ")直接返回 no_events 占位, 不进 GBBQ 协议层:
+        // 空代码会被协议层按前缀规则推断成 US 市场并抛 "暂不支持市场: US",
+        // 触发 2 次重试 + 5 分钟重试队列(2026-12-02 实测单日 1343 次异常)。
+        if (!IsValidSymbol(symbol))
+        {
+            _logger.LogDebug("adj_factor 非法标的跳过: '{Sym}'", symbol);
+            return new List<object>
+            {
+                new Dictionary<string, object?>
+                {
+                    ["symbol"] = symbol,
+                    ["trade_date"] = (string?)null,
+                    ["ex_factor"] = (double?)null,
+                    ["event_status"] = "no_events",
+                },
+            };
+        }
         // 本地表优先(每日 06:45 定时全市场落库): 命中则毫秒级返回, 不打行情服务器。
         // 表未覆盖该标的(新上市等)才走实时 fallback(GBBQ+日K, ~1 秒)。
         var fromTable = GetAdjFactorFromTable(symbol, start, end);
@@ -3331,7 +3401,19 @@ public class MarketDataService : IDisposable
     public async Task<object> GetExTradeAsync(byte market, string code, CancellationToken ct) =>
         await Ex.GetTradeAsync(market, code, 0, 1800, ct);
 
-    /// <summary>解析 "600000.SH" → (600000, Exchange)</summary>
+    /// <summary>
+    /// 标的形态校验: 代码段必须是 6 位数字(可带 .SH/.SZ/.BJ 后缀)。
+    /// 畸形值(如空代码 ".SZ"、纯后缀)会让协议层把空代码按前缀规则推断成 US
+    /// 市场并抛 "暂不支持市场: US" —— 2026-12-02 实测单日 1343 次，全部来自
+    /// 上游传入的畸形 symbol。
+    /// </summary>
+    private static bool IsValidSymbol(string symbol)
+    {
+        if (string.IsNullOrWhiteSpace(symbol)) return false;
+        var code = symbol.Split('.')[0].Trim();
+        return code.Length == 6 && code.All(char.IsDigit);
+    }
+
     /// <summary>
     /// 解析 "600000.SH" → 规范化完整形态。Code 返回<b>带市场信息的完整代码</b>
     /// （点后缀形态原样保留 "000001.SH"；裸代码返回 AddPrefix 规范形态 "sz000001"）。
@@ -3345,6 +3427,10 @@ public class MarketDataService : IDisposable
         var parts = symbol.Split('.');
         if (parts.Length == 2)
         {
+            if (parts[0].Length == 0 || !parts[0].All(char.IsDigit))
+            {
+                throw new FormatException($"非法标的代码: '{symbol}'");
+            }
             var ex = parts[1].ToUpperInvariant() switch
             {
                 "SH" => Exchange.SH,
