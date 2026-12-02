@@ -1200,10 +1200,10 @@ public class MarketDataService : IDisposable
             }
             var askPairs = q.SellLevel.Levels
                 .Where(v => v.Price > 0)
-                .Select(v => new[] { v.Price, (double)v.Number }).ToArray();
+                .Select(v => new[] { v.Price, (long)v.Number }).ToArray();
             var bidPairs = q.BuyLevel.Levels
                 .Where(v => v.Price > 0)
-                .Select(v => new[] { v.Price, (double)v.Number }).ToArray();
+                .Select(v => new[] { v.Price, (long)v.Number }).ToArray();
             list.Add(new
             {
                 symbol = sym,
