@@ -167,13 +167,25 @@ public class MarketDataService : IDisposable
 
     private void PoisonConnection(StConn?[] pool, int slot, StConn? conn, string reason, object? ctx = null)
     {
-        if (conn != null)
+        if (conn == null) return;
+        // 只摘除"仍是该槽当前连接"的那一个。原实现无条件 pool[slot] = null:
+        // 若在毒化之前该槽已被别的线程重连成功换成了新连接, 这行会把**新连接**
+        // 从槽里摘掉却不释放 —— 它变成无人引用的孤儿, 内部心跳定时器继续保活,
+        // socket 永不超时。2026-12-02 分笔压测实测: 240 并发连续毒化后连接数
+        // 从 200 涨到 400(恰好 2 倍) 且空闲状态仍持续增长。
+        var cur = Interlocked.CompareExchange(ref pool[slot], null, conn);
+        if (!ReferenceEquals(cur, conn))
         {
+            // 槽已换新连接: 本次毒化只让旧连接失效, 不动槽位
             _badHosts[conn.Key] = DateTime.UtcNow;
-            _logger.LogWarning("连接[{Slot}]{Ctx}{Reason}，强制重建并冷却节点: {Key}", slot, ctx, reason, conn.Key);
+            _logger.LogWarning("连接[{Slot}]{Ctx}{Reason}，旧连接已失效(槽已换新连接): {Key}",
+                slot, ctx, reason, conn.Key);
             try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+            return;
         }
-        pool[slot] = null;
+        _badHosts[conn.Key] = DateTime.UtcNow;
+        _logger.LogWarning("连接[{Slot}]{Ctx}{Reason}，强制重建并冷却节点: {Key}", slot, ctx, reason, conn.Key);
+        try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
         if (ReferenceEquals(pool, _pool) && slot == 0) _conn0 = null;
     }
 
@@ -2047,6 +2059,67 @@ public class MarketDataService : IDisposable
             });
         }
         return hist;
+    }
+
+    /// <summary>
+    /// 分笔翻页压测: 逐字复刻 GetMinuteForDay 盘中当日分支的分页逻辑
+    /// (GetTradeAsync 1800 笔/页 + 页间间隔), 用于量化该路径的真实吞吐与限流边界。
+    /// 仅供 /api/debug/trade_stress 调用; 不进任何业务链路。
+    /// </summary>
+    public async Task<object> StressTradeAsync(string[] symbols, int intervalMs, int maxPages,
+        CancellationToken ct)
+    {
+        var results = await Task.WhenAll(symbols.Select(async sym =>
+        {
+            var (code, _) = ParseSymbol(sym);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            int pages = 0, rows = 0;
+            string? err = null;
+            try
+            {
+                const ushort pageSize = 1800;
+                ushort start = 0;
+                while (true)
+                {
+                    var resp = await SendAsync(c => c.GetTradeAsync(code, start, pageSize, ct), ct);
+                    rows += resp.List.Count;
+                    pages++;
+                    // 与生产分支同条件: 不满一页 / 偏移到底 / 压测上限
+                    if (resp.List.Count < pageSize || start >= 60000 || pages >= maxPages)
+                    {
+                        break;
+                    }
+                    start += pageSize;
+                    if (intervalMs > 0)
+                    {
+                        await Task.Delay(intervalMs, ct);
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                err = $"{e.GetType().Name}: {e.Message}";
+            }
+            sw.Stop();
+            return new
+            {
+                symbol = sym,
+                pages,
+                rows,
+                ms = (int)sw.ElapsedMilliseconds,
+                error = err,
+            };
+        }));
+        return new
+        {
+            interval_ms = intervalMs,
+            symbols = symbols.Length,
+            total_pages = results.Sum(r => r.pages),
+            total_rows = results.Sum(r => r.rows),
+            failed = results.Count(r => r.error != null),
+            slowest_ms = results.Length > 0 ? results.Max(r => r.ms) : 0,
+            detail = results,
+        };
     }
 
     // ---------- financial ----------

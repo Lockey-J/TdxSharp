@@ -254,7 +254,16 @@ public class TdxConnection : IDisposable
         try
         {
             var bytes = f.ToBytes();
-            await _writeLock.WaitAsync(timeoutCts.Token);
+            try
+            {
+                await _writeLock.WaitAsync(timeoutCts.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                // 连接已被释放(毒化重建/进程退出): 按断线处理, 让上层重试或重建,
+                // 而不是抛一个上层不认识的对象已释放异常。
+                throw new IOException("连接已关闭");
+            }
             try
             {
                 // 连接已断开时 stream 为 null: 抛 IOException 而非 NRE,
@@ -423,7 +432,14 @@ public class TdxConnection : IDisposable
     /// <summary>写原始字节（供握手等直接使用）</summary>
     private async Task WriteAsync(byte[] data, CancellationToken ct)
     {
-        await _writeLock.WaitAsync(ct);
+        try
+        {
+            await _writeLock.WaitAsync(ct);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new IOException("连接已关闭");
+        }
         try
         {
             var stream = _stream ?? throw new IOException("连接已断开");
@@ -447,6 +463,9 @@ public class TdxConnection : IDisposable
         var client = Interlocked.Exchange(ref _client, null);
         try { client?.Dispose(); } catch { /* 忽略释放异常 */ }
         _stream = null;
-        _writeLock.Dispose();
+        // 不释放 _writeLock: SemaphoreSlim 未触碰 AvailableWaitHandle 时无内核句柄,
+        // 不释放不会泄漏; 而提前释放会让**在途** SendFrameAsync 拿到
+        // ObjectDisposedException(Cannot access a disposed object) —— 那不是断线语义,
+        // 上层重试路径无法识别。2026-12-02 分笔压测中 256 路并发下触发 359 次。
     }
 }

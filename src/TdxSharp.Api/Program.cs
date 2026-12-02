@@ -689,6 +689,30 @@ app.MapGet("/api/debug/histtrade", async (string code, string date, MarketDataSe
     }
 });
 
+// debug: 分笔翻页压测(复刻盘中当日分支: 1800 笔/页 + 页间间隔)
+app.MapGet("/api/debug/trade_stress", async (string symbols, int? interval_ms, int? max_pages,
+    MarketDataService svc, CancellationToken ct) =>
+{
+    var list = symbols.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    if (list.Length == 0)
+    {
+        return Results.Json(WrapError("缺少 symbols"), statusCode: 400);
+    }
+    if (list.Length > 64)
+    {
+        return Results.Json(WrapError("单次最多 64 只"), statusCode: 400);
+    }
+    try
+    {
+        var data = await svc.StressTradeAsync(list, interval_ms ?? 250, max_pages ?? 40, ct);
+        return Results.Ok(Wrap(data));
+    }
+    catch (Exception e)
+    {
+        return Results.Json(WrapError(e.Message), statusCode: 502);
+    }
+});
+
 // debug: 连接池预热（并行建连全部 PoolSize 连接, 返回建连耗时分解）
 app.MapGet("/api/debug/pool_warmup", async (MarketDataService svc, CancellationToken ct) =>
 {
