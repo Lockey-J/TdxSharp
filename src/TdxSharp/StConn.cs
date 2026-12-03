@@ -182,11 +182,27 @@ public class StConn : IDisposable
         return SendAsync<KlineResp>(f, cache, ct);
     }
 
+    /// <summary>日K分页页间默认间隔(ms)，可用 TDX_KLINE_PAGE_DELAY_MS 覆盖</summary>
+    public static int KlinePageDelayMs { get; set; } = ReadPageDelayEnv();
+
+    private static int ReadPageDelayEnv()
+    {
+        var v = Environment.GetEnvironmentVariable("TDX_KLINE_PAGE_DELAY_MS");
+        return int.TryParse(v, out var ms) && ms >= 0 ? ms : 250;
+    }
+
     /// <summary>获取日线（全量分页，page 默认 800 根/页，自最新往回拉取 total 根）</summary>
+    /// <param name="pageDelayMs">页间间隔(ms)，-1 用 <see cref="KlinePageDelayMs"/>。
+    /// 该间隔源于早期"每次分页都新拨连接"被服务器判为异常会话而踢线；连接复用后实测
+    /// 32 并发预建长连接下 0ms 亦零失败，批量同步场景可显著调低。</param>
     public async Task<KlineResp> GetKlineDayAllAsync(string code, int total = 10000,
-        CancellationToken ct = default)
+        CancellationToken ct = default, int pageDelayMs = -1)
     {
         const int page = 800;
+        if (pageDelayMs < 0)
+        {
+            pageDelayMs = KlinePageDelayMs;
+        }
         var all = new List<Kline>();
         ushort start = 0;
         while (all.Count < total)
@@ -198,7 +214,10 @@ public class StConn : IDisposable
                 break; // 不足一页说明到头了
             }
             start += page;
-            await Task.Delay(250, ct); // 页间间隔，防服务器踢线
+            if (pageDelayMs > 0)
+            {
+                await Task.Delay(pageDelayMs, ct); // 页间间隔，防服务器踢线
+            }
         }
         return new KlineResp { Count = (ushort)all.Count, List = all };
     }
