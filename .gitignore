@@ -21,6 +21,7 @@ cache/
 # 日志与临时文件
 *.log
 tmp/
+tmp_stress/
 
 # 测试结果
 TestResults/
