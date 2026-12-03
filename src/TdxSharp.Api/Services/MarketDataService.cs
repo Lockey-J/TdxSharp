@@ -1347,12 +1347,15 @@ public class MarketDataService : IDisposable
         // 单批 40 只约 0.3-0.9s, 受 MinuteFanout(TDX_MINUTE_FANOUT, 默认 16) 约束。
         var results = new (List<object> Rows, bool FromCache)[symbols.Length];
         var gate = new SemaphoreSlim(Math.Min(symbols.Length, MinuteFanout));
+        // 增量轮(count>0, 只要尾 N 根)不参与"聚合器前段回填": 全市场 5400 只
+        // 走增量轮时若逐只补前段, 会瞬间打出 5400 次分笔请求。
+        var wantFullDay = count is null or <= 0;
         await Task.WhenAll(symbols.Select(async (symbol, i) =>
         {
             await gate.WaitAsync(ct);
             try
             {
-                results[i] = await GetMinuteOneAsync(symbol, date, startTime, endTime, ct);
+                results[i] = await GetMinuteOneAsync(symbol, date, startTime, endTime, ct, wantFullDay);
             }
             finally
             {
@@ -1659,7 +1662,7 @@ public class MarketDataService : IDisposable
                             {
                                 _minuteCache[$"minute:{sym}:{DateTime.Today:yyyyMMdd}"] = new MinuteCacheEntry
                                 {
-                                    Rows = rows,
+                                    Rows = ToObjects(rows),
                                     Ts = DateTime.Now,
                                     DataDate = DateTime.Today,
                                 };
@@ -1738,6 +1741,36 @@ public class MarketDataService : IDisposable
         public DateTime Minute;
         public double Open, High, Low, Close, Volume, Amount;
     }
+
+    /// <summary>
+    /// 分钟行（内部强类型）。原先各路径直接产匿名对象，导致"聚合器尾段 + 兜底整日"
+    /// 无法合并/回填。对外投影仍是 symbol/datetime/open/high/low/close/volume/amount。
+    /// </summary>
+    private readonly record struct MinuteRow(
+        string Symbol, DateTime Time,
+        double Open, double High, double Low, double Close,
+        double Volume, double Amount);
+
+    private static List<object> ToObjects(List<MinuteRow> rows)
+    {
+        var list = new List<object>(rows.Count);
+        foreach (var r in rows)
+        {
+            list.Add(new
+            {
+                symbol = r.Symbol,
+                datetime = r.Time.ToString("yyyy-MM-dd HH:mm:ss"),
+                open = r.Open,
+                high = r.High,
+                low = r.Low,
+                close = r.Close,
+                volume = r.Volume,
+                amount = Math.Round(r.Amount, 2),
+            });
+        }
+        return list;
+    }
+
     private sealed class AggState
     {
         public DateTime Day;
@@ -1924,6 +1957,31 @@ public class MarketDataService : IDisposable
     }
 
     /// <summary>
+    /// 当日"聚合器覆盖是否从开盘起"的判定边界。聚合器从启动时刻开始累积，
+    /// 首根晚于 09:31 即说明进程是盘中启动/重启的（09:15-09:25 集合竞价期间
+    /// 扫描也会建根，故边界取 09:31 而非 09:30）。
+    /// </summary>
+    private static DateTime OpenBoundary(DateTime day) => day.Date.AddHours(9).AddMinutes(31);
+
+    /// <summary>
+    /// 合并"兜底整日"与"聚合器尾段"：以兜底为底，聚合器同分钟覆盖（聚合器更新、
+    /// 量是累计值差分更准），聚合器多出的尾根追加。合并后按时间升序。
+    /// </summary>
+    private static List<MinuteRow> MergeMinuteRows(List<MinuteRow> baseRows, List<MinuteRow> overrides)
+    {
+        var map = new Dictionary<DateTime, MinuteRow>(baseRows.Count + overrides.Count);
+        foreach (var r in baseRows)
+        {
+            map[r.Time] = r;
+        }
+        foreach (var r in overrides)
+        {
+            map[r.Time] = r;
+        }
+        return map.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToList();
+    }
+
+    /// <summary>
     /// 聚合器键：统一裸 6 位代码。
     /// ParseSymbol 对 "600519.SH" 原样返回全串、对裸 "600519" 返回带前缀的 "sh600519"，
     /// 两种写法互不命中——写入方(扫描, instruments 给的是带后缀形态)与读取方(请求参数)
@@ -1939,7 +1997,7 @@ public class MarketDataService : IDisposable
     }
 
     /// <summary>聚合器分钟线快照(盘中当日路径); 该股无数据返回 null</summary>
-    private List<object>? TryGetAggRows(string symbol)
+    private List<MinuteRow>? TryGetAggRows(string symbol)
     {
         var code = AggKey(symbol);
         if (code == null) return null;
@@ -1949,7 +2007,7 @@ public class MarketDataService : IDisposable
             {
                 return null;
             }
-            var list = new List<object>(st.Bars.Count + 1);
+            var list = new List<MinuteRow>(st.Bars.Count + 1);
             // 零成交分钟必须照常输出(volume=0, 价格=上一根收盘)：
             // 原来这里 `if (b.Volume > 0)` 过滤，把低流动性股票大量分钟吞掉——
             // 002694 盘中只回 50/107 根、002327 缺 6 根、600519 每分钟都有成交所以完整。
@@ -1957,38 +2015,58 @@ public class MarketDataService : IDisposable
             // 盘中口径必须一致，否则 TSP 体检按 240 根判缺口、且这些根永远补不回来。
             foreach (var b in st.Bars)
             {
-                list.Add(new
-                {
-                    symbol,
-                    datetime = b.Minute.ToString("yyyy-MM-dd HH:mm:ss"),
-                    open = b.Open,
-                    high = b.High,
-                    low = b.Low,
-                    close = b.Close,
-                    volume = b.Volume,
-                    amount = Math.Round(b.Amount, 2),
-                });
+                list.Add(new MinuteRow(symbol, b.Minute,
+                    b.Open, b.High, b.Low, b.Close, b.Volume, b.Amount));
             }
             if (st.Cur != null)
             {
-                list.Add(new
-                {
-                    symbol,
-                    datetime = st.Cur.Minute.ToString("yyyy-MM-dd HH:mm:ss"),
-                    open = st.Cur.Open,
-                    high = st.Cur.High,
-                    low = st.Cur.Low,
-                    close = st.Cur.Close,
-                    volume = st.Cur.Volume,
-                    amount = Math.Round(st.Cur.Amount, 2),
-                });
+                list.Add(new MinuteRow(symbol, st.Cur.Minute,
+                    st.Cur.Open, st.Cur.High, st.Cur.Low, st.Cur.Close,
+                    st.Cur.Volume, st.Cur.Amount));
             }
             return list;
         }
     }
 
+    /// <summary>
+    /// 把兜底路径拿到的"当日开盘至今"整段数据回填进聚合器前段。
+    /// 盘中重启后聚合器从重启时刻才开始累积，若不回填，当日请求只能拿到尾段
+    /// （2026-12-03 11:25 重启后 /api/minute?date=今日 只回 7 根 11:25-11:31）。
+    /// 只插到聚合器现有首根之前，不碰 Cur / LastCumVol（那套是累计量差分状态）。
+    /// </summary>
+    private void SeedAggPrefix(string code, List<MinuteRow> rows, DateTime firstAggMinute)
+    {
+        var prefix = new List<AggBar>();
+        foreach (var r in rows)
+        {
+            if (r.Time >= firstAggMinute) break;
+            prefix.Add(new AggBar
+            {
+                Minute = r.Time,
+                Open = r.Open, High = r.High, Low = r.Low, Close = r.Close,
+                Volume = r.Volume, Amount = r.Amount,
+            });
+        }
+        if (prefix.Count == 0) return;
+        lock (_aggLock)
+        {
+            if (!_agg.TryGetValue(code, out var st))
+            {
+                return; // 聚合器没该股(停牌/扫描未覆盖): 交给扫描线程自行建立, 不硬塞
+            }
+            var boundary = st.Bars.Count > 0 ? st.Bars[0].Minute
+                : st.Cur?.Minute ?? DateTime.MaxValue;
+            // 并发下可能已被别的请求回填过，按现有首根重新裁剪，避免重复插入
+            var insert = prefix.Where(b => b.Minute < boundary).ToList();
+            if (insert.Count == 0) return;
+            st.Bars.InsertRange(0, insert);
+            _logger.LogInformation("聚合器前段回填 {Code}: +{N} 根 ({From:HH:mm}-{To:HH:mm})",
+                code, insert.Count, insert[0].Minute, insert[^1].Minute);
+        }
+    }
+
     private async Task<(List<object> Rows, bool FromCache)> GetMinuteOneAsync(string symbol, DateTime? date,
-        DateTime? startTime, DateTime? endTime, CancellationToken ct)
+        DateTime? startTime, DateTime? endTime, CancellationToken ct, bool wantFullDay = true)
     {
         // 缓存: 仅单日模式(date 有值且无窗口)。当日 TTL 必须**大于** TSP 修复轮轮询间隔
         // (depth5 轮 3s / minute 轮 7.5s), 否则下一轮到达时条目必然过期、缓存永不命中——
@@ -2002,9 +2080,30 @@ public class MarketDataService : IDisposable
         if (cacheable && date!.Value.Date == DateTime.Today && IsInSession())
         {
             var agg = TryGetAggRows(symbol);
+            if (agg is { Count: > 0 } && agg[0].Time <= OpenBoundary(DateTime.Today))
+            {
+                return (ToObjects(agg), true);
+            }
             if (agg is { Count: > 0 })
             {
-                return (agg, true);
+                // 聚合器只覆盖尾段 = 进程是盘中启动/重启的（2026-12-03 11:25 重启后
+                // /api/minute?date=今日 只回 7 根）。整日请求时用兜底补齐前段并回填
+                // 聚合器，后续请求恢复零 RTT；只要尾 N 根(count)的增量轮不参与，
+                // 否则 5400 只全市场增量轮会被打成 5400 次分笔。
+                if (wantFullDay)
+                {
+                    var full = await GetMinuteOneAsyncCore(symbol, date, startTime, endTime, ct);
+                    if (full.Count > 0)
+                    {
+                        var code = AggKey(symbol);
+                        if (code != null)
+                        {
+                            SeedAggPrefix(code, full, agg[0].Time);
+                        }
+                        return (ToObjects(MergeMinuteRows(full, agg)), false);
+                    }
+                }
+                return (ToObjects(agg), true);
             }
         }
         string? key = cacheable ? $"minute:{symbol}:{date:yyyyMMdd}" : null;
@@ -2025,7 +2124,8 @@ public class MarketDataService : IDisposable
                 }
             }
         }
-        var rows = await GetMinuteOneAsyncCore(symbol, date, startTime, endTime, ct);
+        var typed = await GetMinuteOneAsyncCore(symbol, date, startTime, endTime, ct);
+        var rows = ToObjects(typed);
         if (key != null && rows.Count > 0)
         {
             lock (_minuteCacheLock)
@@ -2051,7 +2151,7 @@ public class MarketDataService : IDisposable
         return (rows, false);
     }
 
-    private async Task<List<object>> GetMinuteOneAsyncCore(string symbol, DateTime? date,
+    private async Task<List<MinuteRow>> GetMinuteOneAsyncCore(string symbol, DateTime? date,
         DateTime? startTime, DateTime? endTime, CancellationToken ct)
     {
         // 三种模式：
@@ -2070,7 +2170,7 @@ public class MarketDataService : IDisposable
             days = await ResolveTradeDates(symbol, s, e, ct);
             if (days.Count == 0)
             {
-                return new List<object>();
+                return new List<MinuteRow>();
             }
 
             // 历史/窗口统一走分时图接口（GetHistoryMinuteAsync, GetMinuteForDay 历史分支）:
@@ -2241,7 +2341,7 @@ public class MarketDataService : IDisposable
 
     // 单日失败重试 + 降级：与 TSP 分钟修复轮并发时连接池争用会产生空帧
     // （InvalidDataException），延迟重试一次，仍失败则记日志返回空
-    private async Task<List<object>> GetMinuteForDaySafe(string symbol, string code, DateTime day,
+    private async Task<List<MinuteRow>> GetMinuteForDaySafe(string symbol, string code, DateTime day,
         SemaphoreSlim gate, CancellationToken ct)
     {
         var isToday = day.Date == DateTime.Today;
@@ -2299,7 +2399,7 @@ public class MarketDataService : IDisposable
             {
                 _logger.LogWarning("{Symbol} {Day} 分钟合成失败（重试后仍失败，跳过）: {Msg}",
                     symbol, day.ToString("yyyyMMdd"), e.Message);
-                return new List<object>();
+                return new List<MinuteRow>();
             }
         }
     }
@@ -2307,7 +2407,7 @@ public class MarketDataService : IDisposable
     // 单日分笔翻页 → 1 分钟 OHLC。分笔翻页对齐 Go GetMinuteTradeAll：
     // start 为距最新的偏移，start=0 是最新一页，start 递增往回翻，新页插到前面；
     // 页间 250ms 防踢线。非交易日/无数据时通达信返回畸形响应，按空数据处理而非报错。
-    private async Task<List<object>> GetMinuteForDay(string symbol, string code, DateTime day,
+    private async Task<List<MinuteRow>> GetMinuteForDay(string symbol, string code, DateTime day,
         CancellationToken ct)
     {
         var dateStr = day.ToString("yyyyMMdd");
@@ -2341,7 +2441,7 @@ public class MarketDataService : IDisposable
             }
             catch (InvalidDataException) when (trades.Count == 0)
             {
-                return new List<object>(); // 非交易日等场景：空分钟线
+                return new List<MinuteRow>(); // 非交易日等场景：空分钟线
             }
             var klines = TradeMessage.MergeKlines(trades);
             // 零成交分钟同样要出 bar：分笔合成天生只覆盖**有成交**的分钟
@@ -2349,7 +2449,7 @@ public class MarketDataService : IDisposable
             // 分时是 240 根恒定(12-02 的 240 根里 002694 有 121 根量 0)。两条路径
             // 口径必须一致, 否则 TSP 体检按 240 根判缺口, 这些根永远补不回来。
             // 补法: 按交易所分钟网格推进, 缺口用上一根收盘价 + 量 0。
-            var list = new List<object>(klines.Count + 8);
+            var list = new List<MinuteRow>(klines.Count + 8);
             DateTime? lastMinute = null;
             var prevClose = 0.0;
             // 补空上限：只能是"已经发生过"的分钟。分笔序列里带收盘占位记录
@@ -2369,31 +2469,13 @@ public class MarketDataService : IDisposable
                     var gap = NextSessionMinute(lastMinute.Value);
                     for (var i = 0; gap.HasValue && gap.Value < minute && gap.Value <= cap && i < 240; i++)
                     {
-                        list.Add(new
-                        {
-                            symbol,
-                            datetime = gap.Value.ToString("yyyy-MM-dd HH:mm:ss"),
-                            open = prevClose,
-                            high = prevClose,
-                            low = prevClose,
-                            close = prevClose,
-                            volume = 0,
-                            amount = 0.0,
-                        });
+                        list.Add(new MinuteRow(symbol, gap.Value,
+                            prevClose, prevClose, prevClose, prevClose, 0, 0));
                         gap = NextSessionMinute(gap.Value);
                     }
                 }
-                list.Add(new
-                {
-                    symbol,
-                    datetime = k.Time.ToString("yyyy-MM-dd HH:mm:ss"),
-                    open = k.Open,
-                    high = k.High,
-                    low = k.Low,
-                    close = k.Close,
-                    volume = k.Volume,
-                    amount = k.Amount,
-                });
+                list.Add(new MinuteRow(symbol, k.Time,
+                    k.Open, k.High, k.Low, k.Close, k.Volume, k.Amount));
                 lastMinute = minute;
                 prevClose = k.Close;
             }
@@ -2411,20 +2493,15 @@ public class MarketDataService : IDisposable
         // （1 分钟粒度高低≈收盘, 通达信桌面端 1 分钟图同源）；volume=Number(手)；
         // amount 为估算（Price×量×100, 分时图协议无成交额字段）。
         var hResp = await SendAsync(c => c.GetHistoryMinuteAsync(dateStr, code, ct), ct);
-        var hist = new List<object>();
+        var hist = new List<MinuteRow>(hResp.List.Count);
         foreach (var pn in hResp.List)
         {
-            hist.Add(new
-            {
-                symbol,
-                datetime = $"{day:yyyy-MM-dd} {pn.Time}:00",
-                open = pn.Price,
-                high = pn.Price,
-                low = pn.Price,
-                close = pn.Price,
-                volume = pn.Number,
-                amount = Math.Round(pn.Price * pn.Number * 100.0, 2),
-            });
+            var t = DateTime.TryParse($"{day:yyyy-MM-dd} {pn.Time}:00", out var parsed)
+                ? parsed
+                : day;
+            hist.Add(new MinuteRow(symbol, t,
+                pn.Price, pn.Price, pn.Price, pn.Price,
+                pn.Number, Math.Round(pn.Price * pn.Number * 100.0, 2)));
         }
         return hist;
     }
