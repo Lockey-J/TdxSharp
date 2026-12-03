@@ -1899,6 +1899,14 @@ public class MarketDataService : IDisposable
             st.LastCumAmt = -1;
         }
         if (price <= 0) return; // 停牌/异常帧
+        // 只在交易时段建根：扫描循环跑 9:15-15:05，午休(11:31-12:59)与收盘后
+        // (15:01-15:05) 虽无成交但快照仍在推，会把整段午休建成 volume=0 的分钟线
+        // （实测 11:36/11:37 就是这种午休假根），与历史 240 根口径冲突。
+        var mod = ts.Hour * 60 + ts.Minute;
+        if (mod < 555 || (mod > 690 && mod < 780) || mod > 900)
+        {
+            return;
+        }
         var minute = new DateTime(ts.Year, ts.Month, ts.Day, ts.Hour, ts.Minute, 0);
         if (st.Cur == null || st.Cur.Minute != minute)
         {
