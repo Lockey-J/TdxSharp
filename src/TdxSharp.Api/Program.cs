@@ -764,6 +764,16 @@ app.MapGet("/api/debug/sweep", (MarketDataService svc) => Results.Ok(svc.SweepSt
 // DEBUG: 分钟缓存命中率/容量/时段(命中率低=容量不足或 key 口径不一致)
 app.MapGet("/api/debug/minutecache", (MarketDataService svc) => Results.Ok(svc.MinuteCacheStats()));
 
+// debug: 连接池占用/峰值。reset=1 时先清零峰值再返回，便于取区间峰值。
+app.MapGet("/api/debug/poolstats", (int? reset, MarketDataService svc) =>
+{
+    if (reset == 1)
+    {
+        svc.ResetPoolPeak();
+    }
+    return Results.Ok(svc.PoolStats());
+});
+
 // debug: 分笔翻页压测(复刻盘中当日分支: 1800 笔/页 + 页间间隔)
 app.MapGet("/api/debug/trade_stress", async (string symbols, int? interval_ms, int? max_pages,
     MarketDataService svc, CancellationToken ct) =>

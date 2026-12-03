@@ -43,6 +43,39 @@ public class MarketDataService : IDisposable
     private readonly StConn?[] _rtPool = new StConn[RtPoolSize];
     private readonly SemaphoreSlim[] _rtGates;
     private readonly SemaphoreSlim[] _rtInitGates;
+
+    // 池占用观测（诊断端点 /api/debug/pool 用）：当前占用 + 历史峰值。
+    // 只统计"已拿到 slot 闸门"的请求，即真实并发请求数，不含等闸门的排队者。
+    private int _poolInUse, _poolPeak, _rtPoolInUse, _rtPoolPeak;
+
+    private void PoolEnter(bool rt)
+    {
+        if (rt)
+        {
+            var v = Interlocked.Increment(ref _rtPoolInUse);
+            UpdatePeak(ref _rtPoolPeak, v);
+        }
+        else
+        {
+            var v = Interlocked.Increment(ref _poolInUse);
+            UpdatePeak(ref _poolPeak, v);
+        }
+    }
+
+    private void PoolExit(bool rt)
+    {
+        if (rt) Interlocked.Decrement(ref _rtPoolInUse);
+        else Interlocked.Decrement(ref _poolInUse);
+    }
+
+    private static void UpdatePeak(ref int peak, int v)
+    {
+        int cur;
+        while (v > (cur = Volatile.Read(ref peak)))
+        {
+            if (Interlocked.CompareExchange(ref peak, v, cur) == cur) break;
+        }
+    }
     private int _rtRr;
     private DateTime _lastRtKeepAlive = DateTime.MinValue;
     // 实时池节点分配(全节点轮转, 不按区域): Hosts.All 共 41 节点。主池 160 连接
@@ -297,6 +330,7 @@ public class MarketDataService : IDisposable
             {
                 throw new TimeoutException($"连接池 slot {slot} 闸门等待超时(池阻塞)");
             }
+            PoolEnter(useRtPool);
             try
             {
                 return await action(conn).WaitAsync(TimeSpan.FromSeconds(timeoutSec), ct);
@@ -318,15 +352,29 @@ public class MarketDataService : IDisposable
             }
             finally
             {
+                PoolExit(useRtPool);
                 gates[slot].Release();
             }
         }
     }
 
+    /// <summary>
+    /// 在调用方已持有的连接上执行请求（不再另占池槽）。
+    /// 用于 SendParallelAsync 内部需要多步协议调用的场景：外层已占 1 槽，
+    /// 内层若再走 SendAsync 会重复占槽（每只 2 槽，chunk 大时自锁）。
+    /// 不在此重试——异常向上抛，由外层按批次策略重取连接重试。
+    /// </summary>
+    private static Task<T> SendOnAsync<T>(StConn conn, Func<StConn, Task<T>> action, int timeoutSec)
+        => action(conn).WaitAsync(TimeSpan.FromSeconds(timeoutSec));
+
     /// <summary>并行执行一批请求（各连接独立），返回 (索引, 结果或异常)</summary>
+    /// <param name="timeoutSec">
+    /// 单只整体超时。默认 30s 适合单次协议调用；内部含多步调用（如除权因子 = GBBQ + 日K）
+    /// 必须放宽，否则内层还没跑完外层就先抛 TimeoutException 并毒化连接。
+    /// </param>
     private async Task<List<object>> SendParallelAsync<T>(string[] symbols,
         Func<StConn, string, CancellationToken, Task<T>> action, CancellationToken ct,
-        bool useRtPool = false)
+        bool useRtPool = false, int timeoutSec = 30)
     {
         int poolSize = useRtPool ? RtPoolSize : PoolSize;
         var pool = useRtPool ? _rtPool : _pool;
@@ -340,9 +388,10 @@ public class MarketDataService : IDisposable
                     ? await GetRtConnAsync(slot, ct)
                     : await GetConnAsync(slot, ct);
                 await gates[slot].WaitAsync(ct);
+                PoolEnter(useRtPool);
                 try
                 {
-                    return (Sym: sym, Ok: true, Data: (object?)await action(conn, sym, ct).WaitAsync(TimeSpan.FromSeconds(30), ct), Err: (string?)null);
+                    return (Sym: sym, Ok: true, Data: (object?)await action(conn, sym, ct).WaitAsync(TimeSpan.FromSeconds(timeoutSec), ct), Err: (string?)null);
                 }
                 catch (Exception e)
                 {
@@ -368,6 +417,7 @@ public class MarketDataService : IDisposable
                 }
                 finally
                 {
+                    PoolExit(useRtPool);
                     gates[slot].Release();
                 }
             }
@@ -1981,6 +2031,28 @@ public class MarketDataService : IDisposable
         };
     }
 
+    /// <summary>
+    /// 连接池运行态: 当前占用与历史峰值。峰值接近池上限说明有路径重复占槽
+    /// （外层 SendParallelAsync + 内层 SendAsync 各占 1 槽），或批次过大需要拆小。
+    /// </summary>
+    public Dictionary<string, object?> PoolStats() => new()
+    {
+        ["pool_size"] = PoolSize,
+        ["pool_in_use"] = Volatile.Read(ref _poolInUse),
+        ["pool_peak"] = Volatile.Read(ref _poolPeak),
+        ["pool_usage"] = $"{Volatile.Read(ref _poolPeak) * 100.0 / PoolSize:F0}%",
+        ["rt_pool_size"] = RtPoolSize,
+        ["rt_in_use"] = Volatile.Read(ref _rtPoolInUse),
+        ["rt_peak"] = Volatile.Read(ref _rtPoolPeak),
+    };
+
+    /// <summary>重置池峰值（压测前后取区间峰值用）。</summary>
+    public void ResetPoolPeak()
+    {
+        Interlocked.Exchange(ref _poolPeak, Volatile.Read(ref _poolInUse));
+        Interlocked.Exchange(ref _rtPoolPeak, Volatile.Read(ref _rtPoolInUse));
+    }
+
     /// <summary>分钟缓存运行态: 命中率低/淘汰多说明容量不够或 key 口径不一。</summary>
     public Dictionary<string, object?> MinuteCacheStats()
     {
@@ -3460,6 +3532,8 @@ public class MarketDataService : IDisposable
     private async Task SyncAdjFactorEventsAsync(CancellationToken ct)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        // 峰值取本轮的（reset 到当前占用），日志直接反映落库对主力池的压力
+        Interlocked.Exchange(ref _poolPeak, Volatile.Read(ref _poolInUse));
         var rows = await GetInstrumentsAsync("stock", ct);
         // 北交所(.BJ)与沪深一起落库: GBBQ 协议对北交所正常返回(2026-12-03 实测 920107
         // 4 条含 2 次除权除息, 单只 360ms), 只是并发容忍度低——32 路并发会被服务器
@@ -3484,11 +3558,14 @@ public class MarketDataService : IDisposable
         {
             foreach (var chunk in syms.Chunk(size))
             {
+                // 复用外层连接(传 conn 给 FetchAdjEventsAsync): 每只只占 1 槽,
+                // 否则外层 + 内层各占 1 槽, chunk 32 实际吃 64 槽。
+                // 超时 90s: 内层 GBBQ 8s + 日K 60s, 留足余量(默认 30s 会把慢标的砍掉)。
                 var part = await SendParallelAsync(chunk, async (conn, sym, token) =>
                 {
                     try
                     {
-                        var evs = await FetchAdjEventsAsync(sym, null);
+                        var evs = await FetchAdjEventsAsync(sym, null, conn);
                         return (Sym: sym, Evs: (List<AdjEvent>?)evs.Events);
                     }
                     catch (Exception e)
@@ -3496,7 +3573,7 @@ public class MarketDataService : IDisposable
                         _logger.LogWarning("除权因子落库 {Sym} 拉取失败: {Msg}", sym, e.Message);
                         return (Sym: sym, Evs: (List<AdjEvent>?)null);
                     }
-                }, ct);
+                }, ct, timeoutSec: 90);
                 enriched.AddRange(part);
             }
         }
@@ -3511,9 +3588,14 @@ public class MarketDataService : IDisposable
         var all = new List<Dictionary<string, object?>>();
         var symSet = new HashSet<string>();                                    // 有事件的标的
         var scanned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);    // 拉取成功(含零事件)
+        var failed = new List<string>();                                       // 拉取失败(含超时)
         foreach (var item in enriched)
         {
-            if (item is not (string Sym, List<AdjEvent> Evs) || Evs is null) continue;
+            if (item is not (string Sym, List<AdjEvent> Evs) || Evs is null)
+            {
+                if (item is (string BadSym, _)) failed.Add(BadSym);
+                continue;
+            }
             scanned.Add(Sym);
             if (Evs.Count > 0)
             {
@@ -3548,8 +3630,16 @@ public class MarketDataService : IDisposable
             _adjFactorTableLoadedAt = DateTime.UtcNow;
             WriteAdjFactorDiskCache(all, scanned);
         }
-        _logger.LogInformation("除权因子落库完成: {Rows} 行/{Syms} 只(扫描 {Scanned} 只), 耗时 {Sec:F0}s",
-            all.Count, symSet.Count, scanned.Count, sw.Elapsed.TotalSeconds);
+        _logger.LogInformation(
+            "除权因子落库完成: {Rows} 行/{Syms} 只(扫描 {Scanned} 只, 失败 {Failed} 只), " +
+            "耗时 {Sec:F0}s, 主力池峰值 {Peak}/{Size}",
+            all.Count, symSet.Count, scanned.Count, failed.Count, sw.Elapsed.TotalSeconds,
+            Volatile.Read(ref _poolPeak), PoolSize);
+        if (failed.Count > 0)
+        {
+            _logger.LogWarning("除权因子落库失败标的({Count}): {List}",
+                failed.Count, string.Join(",", failed.Take(30)));
+        }
     }
 
     private void WriteAdjFactorDiskCache(List<Dictionary<string, object?>> rows, HashSet<string> scanned)
@@ -3765,7 +3855,7 @@ public class MarketDataService : IDisposable
     }
 
     private async Task<(DateTime Time, DateTime CoveredFrom, List<AdjEvent> Events)> FetchAdjEventsAsync(
-        string symbol, DateTime? start)
+        string symbol, DateTime? start, StConn? conn = null)
     {
         try
         {
@@ -3777,10 +3867,14 @@ public class MarketDataService : IDisposable
                 : 2600;
             var coveredFrom = today.AddDays(-count);
             var (code, _) = ParseSymbol(symbol);
-            // GBBQ 短超时 + 单次重试: 正常标的(含北交所)实测 <1s, 8s 足够; 偶发被服务器
-            // 踢连接(IOException)时重试一次即可恢复, 不至于整只丢事件。
-            var gbbq = await SendAsync(c => c.GetGbbqAsync(code, CancellationToken.None), CancellationToken.None,
-                timeoutSec: 8, retries: 1);
+            // GBBQ: 有外层连接时直接复用（落库路径，外层 SendParallelAsync 已占槽），
+            // 否则走 SendAsync 自取连接（API 实时 fallback 路径）。
+            // 正常标的(含北交所)实测 <1s, 8s 足够；自取连接时加一次重试，偶发被服务器
+            // 踢连接(IOException)可自愈。复用外层连接时不重试——异常上抛由外层重取连接。
+            var gbbq = conn is null
+                ? await SendAsync(c => c.GetGbbqAsync(code, CancellationToken.None), CancellationToken.None,
+                    timeoutSec: 8, retries: 1)
+                : await SendOnAsync(conn, c => c.GetGbbqAsync(code, CancellationToken.None), 8);
             var events = gbbq.List
                 .Where(g => g.IsXRXD())
                 .Select(g => g.XrxD())
@@ -3792,8 +3886,10 @@ public class MarketDataService : IDisposable
             if (events.Count > 0)
             {
                 // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用）
-                var daily = await SendAsync(c => c.GetKlineDayAllAsync(code, count, CancellationToken.None),
-                    CancellationToken.None, timeoutSec: 60);
+                var daily = conn is null
+                    ? await SendAsync(c => c.GetKlineDayAllAsync(code, count, CancellationToken.None),
+                        CancellationToken.None, timeoutSec: 60)
+                    : await SendOnAsync(conn, c => c.GetKlineDayAllAsync(code, count, CancellationToken.None), 60);
                 var closes = daily.List
                     .Where(k => k.Close > 0)
                     .GroupBy(k => k.Time.Date)
