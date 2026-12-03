@@ -758,6 +758,9 @@ app.MapGet("/api/debug/histtrade", async (string code, DateTime? date, MarketDat
 // DEBUG: 扩展行情连接状态（Connected/IsAlive/当前服务器/冷却）
 app.MapGet("/api/debug/ex", (MarketDataService svc) => Results.Ok(svc.ExStatus()));
 
+// DEBUG: 全市场快照扫描时效（周期/并发/每轮耗时/缓存最老年龄 → realtime 时效上限）
+app.MapGet("/api/debug/sweep", (MarketDataService svc) => Results.Ok(svc.SweepStats()));
+
 // debug: 分笔翻页压测(复刻盘中当日分支: 1800 笔/页 + 页间间隔)
 app.MapGet("/api/debug/trade_stress", async (string symbols, int? interval_ms, int? max_pages,
     MarketDataService svc, CancellationToken ct) =>

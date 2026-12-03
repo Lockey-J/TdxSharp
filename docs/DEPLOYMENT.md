@@ -124,6 +124,16 @@ Environment=TDX_POOL_PER_HOST=40
 Environment=TDX_HIST_GATE_MS=150
 ```
 
+全市场实时快照扫描 drop-in `.../sweep.conf`（决定 realtime / realtime_all 时效）：
+
+```ini
+[Service]
+Environment=TDX_SWEEP_INTERVAL_MS=500     # 扫描周期，下限 300；最差时效 ≈ 周期 + 一轮耗时
+Environment=TDX_SWEEP_PARALLELISM=34      # 一轮 70 批的并发；34 → 2 波 ≈ 116ms/轮
+# Environment=TDX_SWEEP_POOL=main         # main(160 槽，默认) / rt(40 槽，重负载下被拖到 1s+)
+# Environment=TDX_SWEEP_FORCE=1           # 仅测试：非盘中强制扫描，生产禁止
+```
+
 启用：
 
 ```bash
