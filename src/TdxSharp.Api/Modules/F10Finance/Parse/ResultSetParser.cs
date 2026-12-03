@@ -171,6 +171,8 @@ public static class ResultSetParser
             canon.Add(n == 0 ? c : $"{c}_{n + 1}");
         }
         // 日期列: 用首个数据行探测（元信息行的日期列不适用）
+        // 注意: 结果集可能整段为空（如北交所/新股的 zyzb RS0 单季度段），此时无法探测，
+        // 返回 -1 由调用方按"空集跳过"处理；只有"有数据行却找不到日期列"才算结构变更
         int dateIdx = -1;
         if (rs.Content.Count > 0)
         {
@@ -179,8 +181,8 @@ public static class ResultSetParser
             {
                 if (ToDate(row0[c]) != null) { dateIdx = c; break; }
             }
+            if (dateIdx < 0) throw new InvalidDataException("未找到日期列，接口结构变更");
         }
-        if (dateIdx < 0) throw new InvalidDataException("未找到日期列，接口结构变更");
         return (dateIdx, canon);
     }
 

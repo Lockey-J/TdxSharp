@@ -20,6 +20,9 @@ public sealed class TqlexClient(IHttpClientFactory httpFactory, IOptions<F10Opti
 
     public string BaseUrl => opt.Value.TqlexBaseUrl.TrimEnd('/');
 
+    /// <summary>传输层失败的最大尝试次数（含首次）</summary>
+    private const int MaxAttempts = 4;
+
     /// <summary>取一个 symbol 的指定表原始响应。symbol 允许 600519 / 600519.SH / 600519.SZ 等格式。</summary>
     public async Task<TqlexResponse> FetchAsync(string symbol, string table, CancellationToken ct)
     {
@@ -54,15 +57,25 @@ public sealed class TqlexClient(IHttpClientFactory httpFactory, IOptions<F10Opti
                     throw new InvalidOperationException($"TQLEX ErrorCode={data.ErrorCode} {data.ErrorInfo} ({code}/{table})");
                 return data;
             }
-            catch (Exception e) when ((e is HttpRequestException or IOException or InvalidDataException
-                                        or TimeoutException or InvalidOperationException)
-                                      && attempt < 3)
+            // 只对传输层故障重试；ct 取消（停机）与业务错误(ErrorCode!=0) 直接抛出
+            // 关键：HttpClient 超时抛的是 TaskCanceledException（OperationCanceledException 子类），
+            // 旧代码未纳入重试名单 → 一次 30s 超时即穿透到调用方，被当成"停机取消"整体中断扫描
+            catch (Exception e) when (!ct.IsCancellationRequested && attempt < MaxAttempts && IsTransient(e))
             {
-                log.LogWarning("TQLEX 第{Attempt}次请求失败 {Code}/{Table}: {Msg}", attempt, code, table, e.Message);
-                await Task.Delay(500 * attempt, ct);
+                log.LogWarning("TQLEX 第{Attempt}/{Max}次请求失败 {Code}/{Table}: {Msg}（稍后重试）",
+                    attempt, MaxAttempts, code, table, Describe(e));
+                await Task.Delay(TimeSpan.FromMilliseconds(400 * attempt * attempt), ct);
             }
         }
     }
+
+    /// <summary>传输层可重试异常（网络抖动/超时/截断响应），业务错误不算</summary>
+    private static bool IsTransient(Exception e) =>
+        e is HttpRequestException or IOException or InvalidDataException
+            or TimeoutException or JsonException or TaskCanceledException;
+
+    private static string Describe(Exception e) =>
+        e is TaskCanceledException ? "请求超时/连接中断(A task was canceled)" : e.Message;
 
     /// <summary>去后缀校验：仅保留 6 位数字，非法输入抛异常（防止 -1005 静默污染）</summary>
     public static string ToBareCode(string symbol)

@@ -36,7 +36,9 @@ public sealed class DbF10SymbolProvider(IServiceScopeFactory scopeFactory) : IF1
 /// F10 财务采集后台服务：
 /// - 每日 DailyScanTime（默认 21:00，盘后披露窗口）自动增量扫描：逐股取 zyzb 比对库内
 ///   最新 report_date，有新披露期才补采 5 表落库（先删后插该股）；
-/// - 启动时若已过当日扫描时刻，10 秒后补跑一次（增量幂等，重跑安全）；
+/// - 定时扫描异常中止（TQLEX 超时/网络抖动）不再等 24h：10 分钟后重试，最多 8 次；
+/// - 单只股票失败只记失败数，不中断整轮；连续 30 只失败判定为整体故障提前中止转重试；
+/// - 启动时若处于扫描时刻后的补跑窗口（默认 12h，跨夜），10 秒后补跑一次（增量幂等）；
 /// - 支持手动触发（/api/f10/scan 增量、/api/f10/collect-all 全量/区段）。
 /// </summary>
 public sealed class F10CollectorService(
@@ -49,39 +51,92 @@ public sealed class F10CollectorService(
 {
     private readonly SemaphoreSlim _scanLock = new(1, 1);
 
+    /// <summary>待执行的重试/补跑时刻（null 表示按正常日程走）</summary>
+    private DateTime? _retryAt;
+    private int _retryCount;
+
+    /// <summary>定时扫描失败后的重试间隔与次数上限（覆盖 21:00 前后几分钟的 TQLEX/网络抖动窗口）</summary>
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromMinutes(10);
+    private const int MaxRetries = 8;
+
+    /// <summary>连续失败多少只判定为整体故障（3 只个别股票长期解析失败不会误伤）</summary>
+    private const int BreakerThreshold = 30;
+
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         var t = opt.Value.DailyScanTime;
-        log.LogInformation("F10CollectorService 启动：每日 {Time} 增量扫描披露（Enabled={Enabled}）",
-            t, opt.Value.Enabled);
+        log.LogInformation("F10CollectorService 启动：每日 {Time} 增量扫描披露（Enabled={Enabled}，补跑窗口 {Win}h）",
+            t, opt.Value.Enabled, opt.Value.CatchUpWindowHours);
 
-        // 启动补跑：错过当日 21:00（如晚上重启）时增量补一次
-        if (opt.Value.Enabled && PastScanTimeToday(t))
-        {
-            await Task.Delay(10_000, ct);
-            try { await RunScanAsync("启动补跑", force: false, ct); }
-            catch (Exception e) { log.LogWarning(e, "F10 启动补跑失败"); }
-        }
+        // 启动补跑：服务在扫描窗口内重启（含扫描中途崩过）时补一次，交给统一循环调度——
+        // 补跑失败同样享受重试，不再"失败一次等 24h"
+        if (opt.Value.Enabled && ShouldCatchUp(t))
+            _retryAt = DateTime.Now.AddSeconds(10);
 
         while (!ct.IsCancellationRequested)
         {
-            var next = NextRun(t);
+            var next = NextWake(t);
             var delay = next - DateTime.Now;
             if (delay < TimeSpan.FromSeconds(1)) delay = TimeSpan.FromSeconds(1);
-            log.LogInformation("F10 下次增量扫描: {Next:yyyy-MM-dd HH:mm:ss}（{Min:F0} 分钟后）",
-                next, delay.TotalMinutes);
+            log.LogInformation("F10 下次增量扫描: {Next:yyyy-MM-dd HH:mm:ss}（{Min:F0} 分钟后）{Tag}",
+                next, delay.TotalMinutes, _retryAt.HasValue ? "[重试]" : "");
             try { await Task.Delay(delay, ct); }
             catch (OperationCanceledException) { break; }
-            if (!opt.Value.Enabled) continue;
-            try { await RunScanAsync("每日定时", force: false, ct); }
-            catch (Exception e) { log.LogError(e, "F10 每日扫描异常"); state.LastError = e.Message; }
+            if (!opt.Value.Enabled) { _retryAt = null; _retryCount = 0; continue; }
+
+            var isRetry = _retryAt.HasValue;
+            var reason = isRetry ? "每日定时重试" : "每日定时";
+            try
+            {
+                await RunScanAsync(reason, force: false, ct);
+                if (isRetry) log.LogInformation("F10 重试扫描成功，恢复正常日程");
+                _retryAt = null;
+                _retryCount = 0;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception e)
+            {
+                state.LastError = e.Message;
+                log.LogError(e, "F10 每日扫描异常（{Reason}）", reason);
+                if (_retryCount < MaxRetries)
+                {
+                    _retryCount++;
+                    _retryAt = DateTime.Now + RetryDelay;
+                    log.LogWarning("F10 扫描中断，{Min} 分钟后重试（{N}/{Max}）",
+                        RetryDelay.TotalMinutes, _retryCount, MaxRetries);
+                }
+                else
+                {
+                    log.LogError("F10 连续 {Max} 次重试仍失败，放弃本轮，等下一个日程", MaxRetries);
+                    _retryAt = null;
+                    _retryCount = 0;
+                }
+            }
         }
     }
 
-    private static bool PastScanTimeToday(string hhmm)
+    /// <summary>下一次唤醒时刻：正常日程与待重试时刻取较早者</summary>
+    private DateTime NextWake(string hhmm)
+    {
+        var next = NextRun(hhmm);
+        if (_retryAt is DateTime r && r < next) return r;
+        return next;
+    }
+
+    /// <summary>
+    /// 是否需要启动补跑：当前在当日扫描时刻之后、且仍在补跑窗口内（默认 12h，跨夜覆盖），
+    /// 并且本轮进程还没成功跑过当日定时扫描（LastDailyScan 早于当日定时点）。
+    /// </summary>
+    private bool ShouldCatchUp(string hhmm)
     {
         var (h, m) = ParseTime(hhmm);
-        return DateTime.Now.TimeOfDay >= new TimeSpan(h, m, 0);
+        var now = DateTime.Now;
+        var todayRun = now.Date.AddHours(h).AddMinutes(m);
+        if (now < todayRun) return false;
+        var win = TimeSpan.FromHours(Math.Clamp(opt.Value.CatchUpWindowHours, 0, 24));
+        if (win <= TimeSpan.Zero || now - todayRun > win) return false;
+        if (state.LastDailyScan is DateTime last && last >= todayRun) return false;
+        return true;
     }
 
     private static (int h, int m) ParseTime(string hhmm)
@@ -148,6 +203,7 @@ public sealed class F10CollectorService(
 
             var parallel = Math.Clamp(opt.Value.Parallelism, 1, 32);
             var po = new ParallelOptions { MaxDegreeOfParallelism = parallel, CancellationToken = ct };
+            var consecutive = 0;
             await Parallel.ForEachAsync(codes, po, async (code, c) =>
             {
                 state.TickScanned();
@@ -164,13 +220,19 @@ public sealed class F10CollectorService(
                     var r = await CollectOneAsync(code, c);
                     Interlocked.Add(ref summary._rows, r.Total);
                     state.TickUpdated();
+                    Volatile.Write(ref consecutive, 0);
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception e)
                 {
                     state.TickError();
                     Interlocked.Increment(ref summary._failed);
                     log.LogWarning("F10 采集 {Code} 失败: {Msg}", code, e.Message);
+                    // 连续失败达阈值 → 判定 TQLEX/网络整体故障，提前中止本轮（外层 10 分钟后重试），
+                    // 避免 5000+ 只股票挨个超时把一轮扫描拖成几小时
+                    if (Interlocked.Increment(ref consecutive) >= BreakerThreshold)
+                        throw new IOException(
+                            $"F10 连续 {BreakerThreshold} 只采集失败，疑似 TQLEX/网络故障，提前中止本轮", e);
                 }
             });
 

@@ -33,11 +33,30 @@ public sealed class F10BulkWriter(F10DbContext db, ILogger<F10BulkWriter> log)
             throw new InvalidOperationException("解析结果为空，无 symbol");
 
         var r = new F10WriteResult { Symbol = symbol };
-        r.ZyZb = await ReplaceAsync(db.ZyZb, symbol, p.ZyZb, ct);
-        r.ZcFzb = await ReplaceAsync(db.ZcFzb, symbol, p.ZcFzb, ct);
-        r.Lyb = await ReplaceAsync(db.Lyb, symbol, p.Lyb, ct);
-        r.XjLlb = await ReplaceAsync(db.XjLlb, symbol, p.XjLlb, ct);
-        r.GbJg = await ReplaceAsync(db.GbJg, symbol, p.GbJg, ct);
+        // 5 表同事务：先删后插若中途崩溃（历史上服务被 SIGBUS/SIGABRT 杀过多次），
+        // 会出现"该股某表中途清空但 zyzb 已更新"的静默空洞——增量探针只看 zyzb 最新期，
+        // 之后永远不会再采这只股票。事务保证要么全换、要么原样保留。
+        // EnableRetryOnFailure 已开启，用户事务必须走执行策略包裹，否则 EF 直接报错。
+        var strategy = db.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            try
+            {
+                r.ZyZb = await ReplaceAsync(db.ZyZb, symbol, p.ZyZb, ct);
+                r.ZcFzb = await ReplaceAsync(db.ZcFzb, symbol, p.ZcFzb, ct);
+                r.Lyb = await ReplaceAsync(db.Lyb, symbol, p.Lyb, ct);
+                r.XjLlb = await ReplaceAsync(db.XjLlb, symbol, p.XjLlb, ct);
+                r.GbJg = await ReplaceAsync(db.GbJg, symbol, p.GbJg, ct);
+                await tx.CommitAsync(ct);
+            }
+            catch
+            {
+                db.ChangeTracker.Clear();
+                try { await tx.RollbackAsync(CancellationToken.None); } catch { /* 连接可能已断，忽略 */ }
+                throw;
+            }
+        });
         r.LatestBgDate = p.LatestBgDate;
         r.ElapsedMs = sw.ElapsedMilliseconds;
         log.LogInformation("F10 落库 {Symbol}: zyzb={A} zcfzb={B} lyb={C} xjllb={D} gbjg={E} 共{Total}行 {Ms}ms",

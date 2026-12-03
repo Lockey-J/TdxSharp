@@ -18,6 +18,9 @@ public sealed class F10Options
     /// <summary>每日定时扫描时刻（HH:mm，服务器本地时间，默认 21:00 盘后披露窗口）</summary>
     public string DailyScanTime { get; set; } = "21:00";
 
+    /// <summary>启动补跑窗口（小时）：服务在扫描时刻之后该窗口内重启才补跑，默认 12h 跨夜覆盖；0 关闭补跑</summary>
+    public int CatchUpWindowHours { get; set; } = 12;
+
     /// <summary>调度开关（false 时 BackgroundService 空转，仍可手动触发）</summary>
     public bool Enabled { get; set; } = true;
 }

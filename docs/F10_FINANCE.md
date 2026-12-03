@@ -206,7 +206,8 @@ app.MapF10Endpoints();                                    // /api/f10/* 全部�
   "TqlexBaseUrl": "http://static.tdx.com.cn:7615",
   "ConnStr": "Server=192.168.0.22;Port=3307;Database=cw_f10;User=f10;Password=CHANGE_ME;CharSet=utf8mb4",
   "Parallelism": 4,
-  "DailyScanTime": "21:00"
+  "DailyScanTime": "21:00",
+  "CatchUpWindowHours": 12
 }
 ```
 
@@ -215,7 +216,9 @@ app.MapF10Endpoints();                                    // /api/f10/* 全部�
 ### 5.5 采集调度（已实现：每日 21:00 增量）
 
 - **每日 21:00**（`DailyScanTime` 可改）：增量扫描全市场。增量判据 = 库内 `cw_zyzb` 该股 `MAX(report_date)` < TQLEX 最新披露期；先只拉 zyzb 探测（1 请求），有新期才补采 5 表（先删后插该股，容更正公告回灌）。5584 只探测 ≈ 并发 4 下约 25-40 分钟；有新披露的股票才多花 4 请求。
-- **启动补跑**：若进程启动时已过当日 21:00，10 秒后自动补跑一次（增量幂等，重跑安全）。
+- **启动补跑**：进程启动时若处于扫描时刻后的补跑窗口内（`CatchUpWindowHours`，默认 12h 跨夜），10 秒后补跑一次（增量幂等，重跑安全）；窗口外启动不补跑，等下一个日程。
+- **失败重试（2026-12-03 加固）**：定时/补跑扫描异常中止后 **10 分钟后重试，最多 8 次**（覆盖 TQLEX 抖动窗口），不再"失败一次等 24h"。历史事故：12-02 21:00 一批请求撞上 30s 超时，`TaskCanceledException` 被当成停机取消穿透到外层，整轮扫描 30 秒即中止，当日披露全丢。
+- **故障隔离**：单只股票失败只计入 `failed`（不再中断整轮）；连续 30 只失败判定 TQLEX/网络整体故障，提前中止本轮并转入重试。TQLEX 客户端对传输层故障（超时/连接重置/截断 JSON）自动重试 4 次，业务错误（`ErrorCode != 0`）不重试。
 - **股票清单来源**：`IF10SymbolProvider` 接口——组合根注入 `MarketDataF10SymbolProvider`（全市场代码表，60 分钟缓存）；未注入时用默认 `DbF10SymbolProvider`（查 cw_zyzb distinct symbol，首采需先手动 collect-all）。
 - 首次全量：`POST /api/f10/collect-all`（2.8 万请求，并发 4，约 2 小时，后台运行）。
 - 演示页（首页 `/`）已加 6 张 F10 测试卡片：TQLEX 原始探测 / 单股采集落库 / 手动增量扫描 / 全市场重采 / 采集进度 / 查询（单股+横截面）。
