@@ -182,13 +182,16 @@ public class StConn : IDisposable
         return SendAsync<KlineResp>(f, cache, ct);
     }
 
-    /// <summary>日K分页页间默认间隔(ms)，可用 TDX_KLINE_PAGE_DELAY_MS 覆盖</summary>
+    /// <summary>日K分页页间默认间隔(ms)，可用 TDX_KLINE_PAGE_DELAY_MS 覆盖。
+    /// 默认 30: 原 250(2026-12-03 前) 源于早期"每次分页都新拨连接"被服务器判为异常
+    /// 会话而踢线，真正解决问题的是后来的连接复用；实测 32 并发预建长连接下 0ms 也
+    /// 零失败(96 只 × 4 页 / 384 请求全通过)，30ms 保留为节流余量。</summary>
     public static int KlinePageDelayMs { get; set; } = ReadPageDelayEnv();
 
     private static int ReadPageDelayEnv()
     {
         var v = Environment.GetEnvironmentVariable("TDX_KLINE_PAGE_DELAY_MS");
-        return int.TryParse(v, out var ms) && ms >= 0 ? ms : 250;
+        return int.TryParse(v, out var ms) && ms >= 0 ? ms : 30;
     }
 
     /// <summary>获取日线（全量分页，page 默认 800 根/页，自最新往回拉取 total 根）</summary>

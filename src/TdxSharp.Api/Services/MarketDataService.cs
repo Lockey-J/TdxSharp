@@ -44,11 +44,6 @@ public class MarketDataService : IDisposable
     private readonly SemaphoreSlim[] _rtGates;
     private readonly SemaphoreSlim[] _rtInitGates;
 
-    // 除权因子落库的日K页间间隔(ms)。StConn 默认 250ms 源自早期"每页新拨连接"被服务器
-    // 判为异常会话而踢线；现在连接池复用长连接，实测 32 并发预建连接下 0ms 也零失败。
-    // 4966 只 × 4 页的页间等待可从约 116s 降到约 28s，故批量同步单独压到 30ms。
-    private const int AdjKlinePageDelayMs = 30;
-
     // 池占用观测（诊断端点 /api/debug/pool 用）：当前占用 + 历史峰值。
     // 只统计"已拿到 slot 闸门"的请求，即真实并发请求数，不含等闸门的排队者。
     private int _poolInUse, _poolPeak, _rtPoolInUse, _rtPoolPeak;
@@ -3890,14 +3885,11 @@ public class MarketDataService : IDisposable
             var list = new List<AdjEvent>();
             if (events.Count > 0)
             {
-                // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用）。
-                // 批量同步压页间间隔到 30ms: 连接已复用，无需为早期"每页新拨连接"留 250ms。
+                // 一次 count 模式日K取齐窗口内收盘价（配价与自检共用），页间间隔走全局 30ms。
                 var daily = conn is null
-                    ? await SendAsync(c => c.GetKlineDayAllAsync(code, count, CancellationToken.None,
-                            pageDelayMs: AdjKlinePageDelayMs),
+                    ? await SendAsync(c => c.GetKlineDayAllAsync(code, count, CancellationToken.None),
                         CancellationToken.None, timeoutSec: 60)
-                    : await SendOnAsync(conn, c => c.GetKlineDayAllAsync(code, count, CancellationToken.None,
-                            pageDelayMs: AdjKlinePageDelayMs), 60);
+                    : await SendOnAsync(conn, c => c.GetKlineDayAllAsync(code, count, CancellationToken.None), 60);
                 var closes = daily.List
                     .Where(k => k.Close > 0)
                     .GroupBy(k => k.Time.Date)
