@@ -65,8 +65,13 @@ public class TdxConnection : IDisposable
     private string[]? _addrs;
     private int _startOffset;
 
-    /// <summary>是否已连接</summary>
-    public bool Connected => Interlocked.CompareExchange(ref _state, 0, 0) == 1;
+    /// <summary>
+    /// 是否已连接。除状态位外还要求 stream 非空：断线处理与重连/接管之间存在极小
+    /// 竞态窗口（OnDisconnected 已置 state=0 并清 stream，随后接管方写回 state=1），
+    /// 只看状态位会出现"Connected=true 但 stream=null"的僵死态 —— 请求永久
+    /// 抛"连接已断开"且重连循环因 Connected=true 立即退出，永不恢复。
+    /// </summary>
+    public bool Connected => Volatile.Read(ref _state) == 1 && _stream != null;
 
     /// <summary>
     /// Socket 级活性检查（非阻塞）：对端断开(TCP 半开/被服务器踢)时 Connected 仍为
@@ -99,6 +104,9 @@ public class TdxConnection : IDisposable
     {
         _options = options ?? new ConnectionOptions();
     }
+
+    /// <summary>更新断线重连候选地址列表（探测建连命名单节点后恢复全量候选用）。</summary>
+    public void SetDialHosts(string[] addrs) => _addrs = addrs;
 
     /// <summary>
     /// 连接到指定地址并完成握手（对应 Go dialWith 的 OnConnected）。
@@ -168,15 +176,30 @@ public class TdxConnection : IDisposable
                 throw new OperationCanceledException();
             }
 
-            // 握手：连接成功后立即发送 setup 帧（持有写锁，完成后才允许业务帧）
+            // 启动读取循环（读循环绑定本次 stream 快照与代际号）
+            _readLoop = Task.Run(() => ReadLoopAsync(gen, stream, _lifetime.Token), _lifetime.Token);
+
+            // 握手：先发 setup 帧并**等待其应答读走**，再允许业务帧。
+            // 扩展行情 DATA 级主站要求 92B 会话包被确认后才应答数据类命令；
+            // 旧实现只写不读（注释写"响应忽略"），业务帧发出时服务端仍认为会话
+            // 未完成 → 直接 RST（2026-12-03 实测：setup 应答 107B 已在缓冲区，
+            // 但 markets/quote 全部 0 字节 + Connection reset）。
             if (_options.Setup != null)
             {
-                await WriteAsync(_options.Setup().ToBytes(), ct);
-                // 等待握手响应（不关联等待者，读取循环会解码并丢弃）
+                try
+                {
+                    await SendFrameAsync(_options.Setup(), null, ct);
+                }
+                catch (TimeoutException)
+                {
+                    // 哑节点/目录级主站不回 setup：继续建连，业务帧失败由调用方判定
+                }
+                catch (IOException)
+                {
+                    // 会话包被拒（节点不支持该帧）：同上，不阻断建连
+                }
             }
 
-            // 启动读取循环与心跳（读循环绑定本次 stream 快照与代际号）
-            _readLoop = Task.Run(() => ReadLoopAsync(gen, stream, _lifetime.Token), _lifetime.Token);
             StartHeartbeat();
         }
         catch
@@ -268,7 +291,14 @@ public class TdxConnection : IDisposable
             {
                 // 连接已断开时 stream 为 null: 抛 IOException 而非 NRE,
                 // 让上层能按"节点踢连接"走毒化重建而不是静默失败。
-                var stream = _stream ?? throw new IOException("连接已断开");
+                // 同时主动走一次断线处理: 若 state 仍停在 1(与 stream 不一致),
+                // 不触发重连会让连接永久卡死(2026-12-03 扩展行情实测)。
+                var stream = _stream;
+                if (stream == null)
+                {
+                    OnDisconnected(Volatile.Read(ref _gen));
+                    throw new IOException("连接已断开");
+                }
                 await stream.WriteAsync(bytes, timeoutCts.Token);
             }
             finally

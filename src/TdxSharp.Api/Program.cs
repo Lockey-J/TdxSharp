@@ -725,12 +725,16 @@ app.MapGet("/api/financial", async (string symbols, string? table, string? lates
 });
 
 // DEBUG: 历史分笔原始响应诊断（临时）
-app.MapGet("/api/debug/histtrade", async (string code, string date, MarketDataService svc, CancellationToken ct) =>
+// date 可空（2026-12-03 修正）：首页调试卡片默认留空，非可空 DateTime 会让请求
+// 变成 400 空响应体 —— 前端 r.json() 直接报 "Unexpected end of JSON input"。
+// 缺省取最近交易日，保证卡片点开就有数据。
+app.MapGet("/api/debug/histtrade", async (string code, DateTime? date, MarketDataService svc, CancellationToken ct) =>
 {
     try
     {
+        var day = date ?? await svc.GetLatestTradeDayAsync(code, ct);
         // 协议 Frame 要求 yyyyMMdd 纯数字; 测试页习惯传 2026-11-27, 这里规范化
-        var compact = date.Replace("-", "").Replace("/", "");
+        var compact = day.ToString("yyyyMMdd");
         var i = TdxSharp.Protocol.Market.ParseInstrument(code);
         var f = TdxSharp.Protocol.Models.HistoryTradeMessage.Frame(compact, code, 0, 10);
         var raw = await svc.DebugSendAsync(f, ct);
@@ -739,6 +743,7 @@ app.MapGet("/api/debug/histtrade", async (string code, string date, MarketDataSe
         return Results.Ok(new
         {
             ok = true,
+            date = compact,
             dataLen = data.Length,
             headHex = Convert.ToHexString(data, 0, Math.Min(24, data.Length)),
             num = data.Length >= 2 ? BitConverter.ToUInt16(data, 0) : 0,
@@ -749,6 +754,9 @@ app.MapGet("/api/debug/histtrade", async (string code, string date, MarketDataSe
         return Results.Ok(new { ok = false, error = e.Message, inner = e.InnerException?.Message });
     }
 });
+
+// DEBUG: 扩展行情连接状态（Connected/IsAlive/当前服务器/冷却）
+app.MapGet("/api/debug/ex", (MarketDataService svc) => Results.Ok(svc.ExStatus()));
 
 // debug: 分笔翻页压测(复刻盘中当日分支: 1800 笔/页 + 页间间隔)
 app.MapGet("/api/debug/trade_stress", async (string symbols, int? interval_ms, int? max_pages,

@@ -1872,6 +1872,10 @@ public class MarketDataService : IDisposable
         return result;
     }
 
+    /// <summary>最近交易日（诊断端点用）：日 K 末根日期，取不到退回今天。</summary>
+    public Task<DateTime> GetLatestTradeDayAsync(string symbol, CancellationToken ct)
+        => GetLatestTradeDay(ParseSymbol(symbol).Code, ct);
+
     private async Task<DateTime> GetLatestTradeDay(string code, CancellationToken ct)
     {
         try
@@ -3487,45 +3491,124 @@ public class MarketDataService : IDisposable
 
     // ---------- 扩展行情（期货/港股/外盘，7727）----------
 
-    private readonly Lazy<ExConn> _exConn = new(() =>
-    {
-        // 9 台候选 × 每台 8 秒拨号预算；整段等待放宽到 150 秒
-        var conn = ExConn.DialDefaultAsync(new ConnectionOptions
-        {
-            Redial = true,
-            TimeoutMs = 10000,
-            DialTimeoutMs = 8000,
-        }).WaitAsync(TimeSpan.FromSeconds(150)).GetAwaiter().GetResult();
-        return conn;
-    });
+    private ExConn? _ex;
+    private readonly SemaphoreSlim _exLock = new(1, 1);
+    private DateTime _exNextAttemptUtc = DateTime.MinValue;
+    private string? _exLastError;
 
-    private ExConn Ex => _exConn.Value;
+    /// <summary>扩展行情连接诊断（/api/debug/ex）。</summary>
+    public object ExStatus()
+    {
+        var e = Volatile.Read(ref _ex);
+        var wait = _exNextAttemptUtc - DateTime.UtcNow;
+        return new
+        {
+            connected = e?.Connected ?? false,
+            alive = e is not null && e.Connection.IsAlive(),
+            key = e?.Key,
+            dialing = _exLock.CurrentCount == 0,
+            cooldownSec = wait > TimeSpan.Zero ? Math.Ceiling(wait.TotalSeconds) : 0,
+            lastError = _exLastError,
+        };
+    }
+
+    /// <summary>
+    /// 取扩展行情连接；不健康则重建。
+    /// 原实现是 Lazy 单例：首次拨号成功后永不重建，一旦断线就永久 502「连接已断开」
+    /// （2026-12-03 实测 7727 全部可达但接口持续失败）。改为按需探测 + 主动重建：
+    /// - Connected 为 false 或 socket 已死（IsAlive 非阻塞 Poll）→ 重建
+    /// - 重建单飞，30s 真实取消（不用 WaitAsync 抛异常，避免底层继续拨号成孤儿）
+    /// - 失败进入 10s 冷却，期间快速失败而不是每个请求都拨 30s
+    /// </summary>
+    private async Task<ExConn> GetExAsync(CancellationToken ct)
+    {
+        var cur = Volatile.Read(ref _ex);
+        if (cur is not null && cur.Connected && cur.Connection.IsAlive())
+        {
+            return cur;
+        }
+
+        var wait = _exNextAttemptUtc - DateTime.UtcNow;
+        if (wait > TimeSpan.Zero)
+        {
+            throw new IOException(
+                $"扩展行情连接不可用(重建冷却中 {Math.Ceiling(wait.TotalSeconds)}s): {_exLastError}");
+        }
+
+        await _exLock.WaitAsync(ct);
+        try
+        {
+            cur = _ex;
+            if (cur is not null && cur.Connected && cur.Connection.IsAlive())
+            {
+                return cur;
+            }
+            // 主动 Dispose 旧连接：取消其 lifetime，终止后台重连，避免与新连接互相覆盖
+            if (cur is not null)
+            {
+                try { cur.Dispose(); } catch { /* 忽略释放异常 */ }
+                _ex = null;
+            }
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(45));
+            try
+            {
+                // 探测式建连：7727 部分节点 TCP 可连但业务帧不回（哑节点），
+                // 盲连会永久停在"连接已断开/请求超时"。逐台探测 3s/台。
+                var fresh = await ExConn.DialProbeAsync(Hosts.Ex, new ConnectionOptions
+                {
+                    Redial = true,
+                    TimeoutMs = 10000,
+                    DialTimeoutMs = 8000,
+                }, probeTimeoutMs: 3000, cts.Token);
+                _ex = fresh;
+                _exLastError = null;
+                _logger.LogInformation("扩展行情连接已建立: {Key}", fresh.Key);
+                return fresh;
+            }
+            catch (Exception e)
+            {
+                _exLastError = e.Message;
+                // 60s 冷却：免费扩展行情主站对频繁探测敏感（短时间大量连接会被 RST），
+                // 且当前无 DATA 级主站时每次探测注定失败，没必要每请求打一轮。
+                _exNextAttemptUtc = DateTime.UtcNow.AddSeconds(60);
+                _logger.LogWarning("扩展行情连接重建失败(60s 后重试): {Msg}", e.Message);
+                throw new IOException($"扩展行情连接不可用: {e.Message}", e);
+            }
+        }
+        finally
+        {
+            _exLock.Release();
+        }
+    }
 
     public async Task<object> GetExMarketsAsync(CancellationToken ct)
     {
-        var markets = await Ex.GetMarketsAsync(ct);
+        var ex = await GetExAsync(ct);
+        var markets = await ex.GetMarketsAsync(ct);
         return new { count = markets.Count, markets = markets.Select(m => new { m.Market, m.Category, m.Name, m.ShortName }) };
     }
 
     public async Task<object> GetExInstrumentsAsync(byte market, uint start, ushort count, CancellationToken ct)
     {
-        var list = await Ex.GetInstrumentsAsync(start, count, ct);
+        var ex = await GetExAsync(ct);
+        var list = await ex.GetInstrumentsAsync(start, count, ct);
         var filtered = market == 0 ? list : list.Where(i => i.Market == market).ToList();
         return new { count = filtered.Count, instruments = filtered.Select(i => new { i.Category, i.Market, i.Code, i.Name, i.Desc }) };
     }
 
     public async Task<object> GetExQuoteAsync(byte market, string code, CancellationToken ct) =>
-        await Ex.GetQuoteAsync(market, code, ct);
+        await (await GetExAsync(ct)).GetQuoteAsync(market, code, ct);
 
     public async Task<object> GetExBarsAsync(byte category, byte market, string code,
         ushort start, ushort count, CancellationToken ct) =>
-        await Ex.GetBarsAsync(category, market, code, start, count, ct);
+        await (await GetExAsync(ct)).GetBarsAsync(category, market, code, start, count, ct);
 
     public async Task<object> GetExMinuteAsync(byte market, string code, CancellationToken ct) =>
-        await Ex.GetMinuteAsync(market, code, ct);
+        await (await GetExAsync(ct)).GetMinuteAsync(market, code, ct);
 
     public async Task<object> GetExTradeAsync(byte market, string code, CancellationToken ct) =>
-        await Ex.GetTradeAsync(market, code, 0, 1800, ct);
+        await (await GetExAsync(ct)).GetTradeAsync(market, code, 0, 1800, ct);
 
     /// <summary>
     /// 标的形态校验: 代码段必须是 6 位数字(可带 .SH/.SZ/.BJ 后缀)。

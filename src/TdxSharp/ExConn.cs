@@ -11,6 +11,7 @@ namespace TdxSharp;
 public class ExConn : IDisposable
 {
     private readonly TdxConnection _conn;
+    private readonly ConnectionOptions _options;
 
     /// <summary>底层连接（供测试/诊断访问）</summary>
     public TdxConnection Connection => _conn;
@@ -20,6 +21,20 @@ public class ExConn : IDisposable
 
     /// <summary>是否已连接</summary>
     public bool Connected => _conn.Connected;
+
+    /// <summary>业务请求超时（毫秒）；探测期用短超时，命中后调回常规值。</summary>
+    public int TimeoutMs
+    {
+        get => _options.TimeoutMs;
+        set => _options.TimeoutMs = value;
+    }
+
+    /// <summary>断线自动重连开关（探测期关闭，命中后开启）。</summary>
+    public bool Redial
+    {
+        get => _options.Redial;
+        set => _options.Redial = value;
+    }
 
     /// <summary>连接断开事件</summary>
     public event Action<string?>? Disconnected
@@ -35,9 +50,10 @@ public class ExConn : IDisposable
         remove => _conn.Reconnected -= value;
     }
 
-    public ExConn(TdxConnection conn)
+    public ExConn(TdxConnection conn, ConnectionOptions? options = null)
     {
         _conn = conn;
+        _options = options ?? new ConnectionOptions();
         _conn.Decode = Decode;
     }
 
@@ -46,6 +62,74 @@ public class ExConn : IDisposable
         CancellationToken ct = default)
     {
         return await DialHostsAsync(Hosts.Ex, options, ct);
+    }
+
+    /// <summary>
+    /// 探测式建连：TCP 可达 ≠ 业务可用。
+    /// 2026-12-03 实测 9 台 7727 全部 TCP 可连、setup/count 有应答，但 markets/quote
+    /// 帧一律被 RST —— 它们都是"目录级"主站，不是供数的 DATA 级主站。
+    /// 因此并发建连后用 markets 帧验证（区分度最佳），首个有响应的节点才入选。
+    /// 并发而非串行：9 台 × 3s 串行要 27s，并发只需一个超时窗口。
+    /// </summary>
+    public static async Task<ExConn> DialProbeAsync(string[] hosts,
+        ConnectionOptions? options = null, int probeTimeoutMs = 3000,
+        CancellationToken ct = default)
+    {
+        var addrs = hosts.Select(h => h.Contains(':') ? h : h + ":7727").ToArray();
+        var tasks = addrs.Select(async addr =>
+        {
+            // 每台独立 options：并发时共享实例会互相改 TimeoutMs
+            var opts = new ConnectionOptions
+            {
+                Redial = false,
+                TimeoutMs = probeTimeoutMs,
+                DialTimeoutMs = 6000,
+                Setup = options?.Setup ?? (() => ExMessage.FrameSetup()),
+                Heartbeat = options?.Heartbeat ?? (() => ExMessage.FrameCount()),
+            };
+            var conn = new TdxConnection(opts);
+            var ex = new ExConn(conn, opts);
+            try
+            {
+                await conn.ConnectAsync(new[] { addr }, ct);
+                var markets = await ex.GetMarketsAsync(ct);
+                if (markets.Count == 0)
+                {
+                    conn.Dispose();
+                    return null;
+                }
+                return (ExConn?)ex;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                conn.Dispose();
+                throw;
+            }
+            catch
+            {
+                conn.Dispose();
+                return null;
+            }
+        }).ToArray();
+        var results = await Task.WhenAll(tasks);
+        var chosen = results.FirstOrDefault(r => r is not null);
+        if (chosen is null)
+        {
+            throw new AggregateException(
+                "扩展行情无可用节点：9 台均为目录级主站（仅应答 setup/count，不供行情数据）");
+        }
+        // 释放探测成功的其余节点，选中节点恢复正常超时 + 断线重连全部候选
+        foreach (var r in results)
+        {
+            if (r is not null && !ReferenceEquals(r, chosen))
+            {
+                try { r.Dispose(); } catch { /* 忽略 */ }
+            }
+        }
+        chosen.TimeoutMs = 10000;
+        chosen.Redial = true;
+        chosen.Connection.SetDialHosts(addrs);
+        return chosen;
     }
 
     /// <summary>遍历扩展行情服务器列表连接（裸 IP 默认端口 7727）</summary>
