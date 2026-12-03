@@ -115,12 +115,14 @@ Environment=DOTNET_SYSTEM_NET_DISABLEIPV6=1
 WantedBy=multi-user.target
 ```
 
-连接池调优 drop-in `/etc/systemd/system/tdxsharp-api.service.d/pool.conf`：
+连接池调优 drop-in `/etc/systemd/system/tdxsharp-api.service.d/pool.conf`（实时池 80 槽是扫描迁入后的配置）：
 
 ```ini
 [Service]
 Environment=TDX_POOL_SIZE=160
 Environment=TDX_POOL_PER_HOST=40
+Environment=TDX_RT_POOL_SIZE=80
+Environment=TDX_RT_PER_HOST=4
 Environment=TDX_HIST_GATE_MS=150
 ```
 
@@ -129,10 +131,23 @@ Environment=TDX_HIST_GATE_MS=150
 ```ini
 [Service]
 Environment=TDX_SWEEP_INTERVAL_MS=500     # 扫描周期，下限 300；最差时效 ≈ 周期 + 一轮耗时
-Environment=TDX_SWEEP_PARALLELISM=34      # 一轮 70 批的并发；34 → 2 波 ≈ 116ms/轮
-# Environment=TDX_SWEEP_POOL=main         # main(160 槽，默认) / rt(40 槽，重负载下被拖到 1s+)
+Environment=TDX_SWEEP_PARALLELISM=45      # 70 批分 2 波，每台节点约 2.1 并发（最优档，70 反而更差）
+Environment=TDX_SWEEP_BATCH=80            # 每次批量报价股数，上限 80（单帧上限）
+Environment=TDX_SWEEP_POOL=rt             # rt(实时池 80 槽，默认) / main(主池 160 槽)
 # Environment=TDX_SWEEP_FORCE=1           # 仅测试：非盘中强制扫描，生产禁止
 ```
+
+扫描走 rt 池的原因（2026-12-03 盘中实测，500ms 周期）：
+
+| 池 | 并发 | last_ms p50 | p90 | max | 超周期率 |
+|---|---|---|---|---|---|
+| 主池 160 | 34 | 151 | 808 | 1547 | 41% |
+| rt 池 80 | 45 | 318 | 494 | 576 | 8%（负载平稳时段）|
+| rt 池 80 | 45 | 438 | 890 | 1201 | 51%（full_minute 高峰时段）|
+
+主池会被 TSP `full_minute` 的全市场请求（每秒 1-2 个 100 只请求，服务端再 fanout）
+挤占 slot，长尾 1.5s；rt 池长尾明显更短。注意两池共用 Hosts.All 中的 20 台节点，
+分钟轮高峰时 rt 池同样会被拖慢——这是上游总吞吐限制，不是池配置问题。
 
 启用：
 

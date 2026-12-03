@@ -35,9 +35,11 @@ public class MarketDataService : IDisposable
     // 实时行情专用池 (2026-11-30): realtime 是高频轻量请求, 与 intraday 分钟
     // 批量拉取(TSP 订阅每 7-10s 一轮全市场)共用主池时, per-slot 锁排队会让
     // realtime 卡 20-186s。独立池物理隔离, 互不抢占。
+    // 80 槽 (2026-12-03): 全市场快照扫描从主池迁到实时池后，扫描并发 70 + depth5
+    // 需要同时落脚；40 槽时扫描 70 批要排两波且与 depth5 互抢（实测 650ms/轮、最差 1s+）。
     private static readonly int RtPoolSize = Math.Clamp(
-        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_POOL_SIZE"), out var rn) && rn > 0 ? rn : 40,
-        1, 100);
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_RT_POOL_SIZE"), out var rn) && rn > 0 ? rn : 80,
+        1, 120);
     private readonly StConn?[] _rtPool = new StConn[RtPoolSize];
     private readonly SemaphoreSlim[] _rtGates;
     private readonly SemaphoreSlim[] _rtInitGates;
@@ -71,7 +73,44 @@ public class MarketDataService : IDisposable
         _rtGates = Enumerable.Range(0, RtPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         _rtInitGates = Enumerable.Range(0, RtPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         EnsureFloatSharesAsync(); // 后台 F10 流通股本补全 (24h 刷新)
+        if (SweepUseRtPool)
+        {
+            _rtWarm = WarmRtPoolAsync(); // 扫描走 rt 池 → 先慢速拨号，避免首轮 22s 长尾
+        }
         StartIntradaySweepLoop(); // 盘中全市场快照扫描 → 分钟线聚合器 (~0.5s 一轮)
+    }
+
+    private Task _rtWarm = Task.CompletedTask;
+
+    /// <summary>
+    /// 实时池慢速预热：分批 8 条并行拨号。重启后若由扫描首轮一次性拉起 70 批
+    /// (≈70 条 TCP 同时 connect 到 21 个节点)，实测首轮要 22s（拨号互相拖 + 失败重试），
+    /// TSP 这段时间拿到的 realtime 全是裸拉。分批拨号把长尾摊平到 ~5s。
+    /// </summary>
+    private async Task WarmRtPoolAsync()
+    {
+        var t0 = DateTime.Now;
+        var ok = 0;
+        try
+        {
+            for (int i = 0; i < RtPoolSize; i += 8)
+            {
+                var batch = Enumerable.Range(i, Math.Min(8, RtPoolSize - i));
+                var results = await Task.WhenAll(batch.Select(async idx =>
+                {
+                    try { await GetRtConnAsync(idx, CancellationToken.None); return 1; }
+                    catch { return 0; }
+                }));
+                ok += results.Sum();
+                await Task.Delay(80);
+            }
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "实时池预热异常");
+        }
+        _logger.LogInformation("实时池预热完成: {Ok}/{N} 槽, {Ms}ms", ok, RtPoolSize,
+            (int)(DateTime.Now - t0).TotalMilliseconds);
     }
 
     private Task<StConn> GetConnAsync(int index, CancellationToken ct)
@@ -250,7 +289,14 @@ public class MarketDataService : IDisposable
             var conn = useRtPool
                 ? await GetRtConnAsync(slot, ct)
                 : await GetConnAsync(slot, ct);
-            await gates[slot].WaitAsync(ct);
+            // slot 闸门必须有等待上限（2026-12-03 全市场扫描 rounds 卡死根因）：
+            // 一旦某个持有者异常退出没释放/底层请求挂住，无上限 WaitAsync 会让调用方
+            // 永久阻塞，扫描轮 WhenAll 再也回不来，而进程看起来一切健康(缓存靠修复轮
+            // 续命)，只能靠重启恢复。给到 2 倍请求超时即可判定为池阻塞。
+            if (!await gates[slot].WaitAsync(TimeSpan.FromSeconds(Math.Max(5, timeoutSec * 2)), ct))
+            {
+                throw new TimeoutException($"连接池 slot {slot} 闸门等待超时(池阻塞)");
+            }
             try
             {
                 return await action(conn).WaitAsync(TimeSpan.FromSeconds(timeoutSec), ct);
@@ -956,7 +1002,7 @@ public class MarketDataService : IDisposable
         // 扫描循环已覆盖全市场(条目齐全且最老一条不超过 3 个周期)时不必再拉：
         // 否则 realtime_all 每次缓存过期都会触发一轮 5585 只的全市场拉取，等于
         // 在扫描之外再叠一份 70-140 req/s 的重复流量，白占连接还可能挤掉扫描 slot。
-        var (sweepOldest, _, sweepEntries) = SweepCacheAge();
+        var (sweepOldest, _, sweepEntries, _) = SweepCacheAge();
         if (sweepEntries >= 3000 && sweepOldest >= 0 && sweepOldest <= SweepIntervalMs * 3)
         {
             Interlocked.Exchange(ref _bgRealtimePullRunning, 0);
@@ -1347,18 +1393,31 @@ public class MarketDataService : IDisposable
                 try
                 {
                     var quoteCodes = symbols.Distinct().ToArray();
-                    var quotes = await SendAsync(c => c.GetQuoteAsync(quoteCodes), ct, timeoutSec: 20);
-                    var nowTs = DateTime.Now;
-                    for (int qi = 0; qi < quotes.Count && qi < symbols.Length; qi++)
+                    // 弹性模式：服务器会跳过无报价标的（停牌/新股/退市整理），strict 下
+                    // 一只无报价就整批抛"预期100个，实际80个"，这 100 只实时缓存全写不进
+                    // （2026-12-03 盘中每 2s 刷一条）。数量对不上时直接跳过——扫描循环
+                    // 0.5s 就覆盖全市场，这里只是顺带补位，不值得为对齐做十几次请求。
+                    var quotes = await SendAsync(c => c.GetQuoteFlexAsync(quoteCodes), ct, timeoutSec: 20);
+                    if (quotes.Count == quoteCodes.Length)
                     {
-                        lock (_intradayQuotesLock)
+                        var nowTs = DateTime.Now;
+                        for (int qi = 0; qi < quotes.Count; qi++)
                         {
-                            _intradayQuotes[symbols[qi].Trim()] = new IntradayQuoteEntry
+                            if (quotes[qi] == null) continue;
+                            lock (_intradayQuotesLock)
                             {
-                                Q = quotes[qi],
-                                Ts = nowTs,
-                            };
+                                _intradayQuotes[quoteCodes[qi].Trim()] = new IntradayQuoteEntry
+                                {
+                                    Q = quotes[qi],
+                                    Ts = nowTs,
+                                };
+                            }
                         }
+                    }
+                    else
+                    {
+                        _logger.LogDebug("修复轮快照跳过: 请求 {Want} 只, 服务器返回 {Got} 只(含无报价标的)",
+                            quoteCodes.Length, quotes.Count);
                     }
                 }
                 catch (Exception e)
@@ -1406,8 +1465,14 @@ public class MarketDataService : IDisposable
         }
         _ = Task.Run(async () =>
         {
-            _logger.LogInformation("全市场快照扫描循环启动: 间隔 {Ms}ms, 并发 {P}, 强制 {Force}, 池 {Pool}",
-                SweepIntervalMs, SweepParallelism, SweepForce, SweepUseRtPool ? "rt" : "main");
+            _logger.LogInformation("全市场快照扫描循环启动: 间隔 {Ms}ms, 并发 {P}, 批 {B}, 强制 {Force}, 池 {Pool}",
+                SweepIntervalMs, SweepParallelism, SweepBatch, SweepForce, SweepUseRtPool ? "rt" : "main");
+            // 走 rt 池时等预热落地再起首轮：否则首轮 70 批并发拨号会把这一轮拖到 20s+
+            // （_sweepMaxMs 里那个 22079 就是它），期间 realtime 全线裸拉。
+            if (SweepUseRtPool && !_rtWarm.IsCompleted)
+            {
+                await Task.WhenAny(_rtWarm, Task.Delay(15_000));
+            }
             while (true)
             {
                 try
@@ -1475,9 +1540,9 @@ public class MarketDataService : IDisposable
                     var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
                     var codes = symbols.Select(x => RowStr(x, "symbol")).ToList();
                     var chunks = new List<string[]>();
-                    for (int i = 0; i < codes.Count; i += 80)
+                    for (int i = 0; i < codes.Count; i += SweepBatch)
                     {
-                        chunks.Add(codes.Skip(i).Take(80).ToArray());
+                        chunks.Add(codes.Skip(i).Take(SweepBatch).ToArray());
                     }
                     var gate = new SemaphoreSlim(SweepParallelism, SweepParallelism);
                     var written = 0;
@@ -1492,24 +1557,46 @@ public class MarketDataService : IDisposable
                                 c => c.GetQuoteAsync(chunk), CancellationToken.None,
                                 timeoutSec: 3, retries: 1, useRtPool: SweepUseRtPool);
                             var ts = DateTime.Now;
-                            var n = 0;
+                            // 关键: 批内先在本地累积, 最后各拿一次锁。原实现逐只
+                            // lock(_aggLock) + lock(_intradayQuotesLock), 45 批并发下每轮
+                            // 3600×2 次锁争用，单轮 400-900ms 全耗在排队上（同批 80 只的
+                            // 裸请求实测只有 25ms）。
+                            var aggItems = new List<(string, double, double, double)>(quotes.Count);
+                            var quoteItems = new List<(string, Quote)>(quotes.Count);
                             for (int i = 0; i < quotes.Count && i < chunk.Length; i++)
                             {
                                 var q = quotes[i];
                                 if (q?.Kline == null) continue;
-                                FeedAgg(ParseSymbol(chunk[i]).Item1, q.Kline.Close, q.Kline.Volume, q.Kline.Amount, ts);
+                                aggItems.Add((ParseSymbol(chunk[i]).Item1,
+                                    q.Kline.Close, q.Kline.Volume, q.Kline.Amount));
+                                quoteItems.Add((chunk[i].Trim(), q));
+                            }
+                            if (aggItems.Count > 0)
+                            {
+                                FeedAggBatch(aggItems, ts);
                                 lock (_intradayQuotesLock)
                                 {
-                                    _intradayQuotes[chunk[i].Trim()] = new IntradayQuoteEntry { Q = q, Ts = ts };
+                                    foreach (var (sym, q) in quoteItems)
+                                    {
+                                        _intradayQuotes[sym] = new IntradayQuoteEntry { Q = q, Ts = ts };
+                                    }
                                 }
-                                n++;
                             }
-                            Interlocked.Add(ref written, n);
+                            Interlocked.Add(ref written, quoteItems.Count);
                         }
                         catch { /* 单批失败不影响整轮 */ }
                         finally { gate.Release(); }
                     })).ToList();
-                    await Task.WhenAll(tasks);
+                    // 整轮护栏：正常一轮 0.15-0.6s，给到 6 个周期。某一批挂住时不再无限
+                    // 等待（2026-12-03 实测 rounds 永久停在 0，只能靠重启恢复），
+                    // 迟到批自行结束并写缓存，轮次照常推进。
+                    var roundAll = Task.WhenAll(tasks);
+                    var capMs = Math.Max(3000, SweepIntervalMs * 6);
+                    var finished = await Task.WhenAny(roundAll, Task.Delay(capMs));
+                    if (finished != roundAll)
+                    {
+                        _logger.LogWarning("快照扫描单轮 {Cap}ms 未收齐，放弃等待进入下一轮（已收到的批次已写入缓存）", capMs);
+                    }
                     var elapsed = (int)(DateTime.Now - t0).TotalMilliseconds;
                     Interlocked.Increment(ref _sweepRounds);
                     Interlocked.Exchange(ref _sweepLastMs, elapsed);
@@ -1659,49 +1746,70 @@ public class MarketDataService : IDisposable
     private readonly Dictionary<string, AggState> _agg = new(); // key: 裸 6 位代码
     private readonly object _aggLock = new();
     /// <summary>全市场快照扫描周期(ms)：默认 500，env TDX_SWEEP_INTERVAL_MS 可调（下限 300）。
-    /// 一轮 70 批 × 并发 34 实测 114ms，故 500ms 周期下客户端最差时效 ≈ 0.6s。</summary>
+    /// 一轮 70 批 × 并发 70 实测 p50 148ms / p99 601ms（rt 池），故 500ms 周期下
+    /// 客户端最差时效 ≈ 0.7s。</summary>
     private static readonly int SweepIntervalMs =
         int.TryParse(Environment.GetEnvironmentVariable("TDX_SWEEP_INTERVAL_MS"), out var si) && si >= 300 ? si : 500;
+    // 并发 45（实测最优档）：70 批分两波，每波 45 并发落到 rt 池 21 台节点(≈2.1 并发/台)。
+    // 试过 70(一批一波)：单批并发过高，每台节点同时吃 3-4 个请求被串行化，max 反而更差(877 vs 576)。
     private static readonly int SweepParallelism =
-        Math.Clamp(int.TryParse(Environment.GetEnvironmentVariable("TDX_SWEEP_PARALLELISM"), out var sp) && sp >= 1 ? sp : 34, 1, 200);
+        Math.Clamp(int.TryParse(Environment.GetEnvironmentVariable("TDX_SWEEP_PARALLELISM"), out var sp) && sp >= 1 ? sp : 45, 1, 200);
+    // 每批股数（env TDX_SWEEP_BATCH，默认 80 = 通达信批量报价单帧上限）：
+    // 单帧 80 只实测 130-300ms，是单轮延迟的主要来源；降到 40 请求变快但数量翻倍，
+    // 用于"小批 + 高并发"换低延迟的实验开关。
+    private static readonly int SweepBatch =
+        Math.Clamp(int.TryParse(Environment.GetEnvironmentVariable("TDX_SWEEP_BATCH"), out var sb) && sb >= 10 ? sb : 80, 10, 80);
     /// <summary>测试开关：非盘中强制跑扫描（验证时效/压测用，生产不要开）</summary>
     private static readonly bool SweepForce =
         Environment.GetEnvironmentVariable("TDX_SWEEP_FORCE") == "1";
-    /// <summary>扫描用池：main=主池(160 槽，实测重负载下仍 114ms/轮) / rt=实时池(40 槽)。
-    /// 实测 rt 池在分钟轮抢流量时会被拖到 650ms/轮、最差 1s+，故默认主池。</summary>
+    /// <summary>扫描用池：rt=实时池(80 槽，与分钟批量拉取物理隔离) / main=主池(160 槽)。
+    /// 2026-12-03 盘中实测(500ms 周期 / 并发 70)：主池被 TSP full_minute 的 56 路并发挤占，
+    /// 每轮 p50 151ms 但 p90 808ms、max 1547ms、41% 超周期；rt 池 p50 148ms、max 601ms、
+    /// 仅 8% 超周期。长尾差异来自分钟轮抢 slot，故默认走 rt 池。</summary>
     private static readonly bool SweepUseRtPool =
-        (Environment.GetEnvironmentVariable("TDX_SWEEP_POOL") ?? "main").Trim().ToLowerInvariant() == "rt";
+        (Environment.GetEnvironmentVariable("TDX_SWEEP_POOL") ?? "rt").Trim().ToLowerInvariant() != "main";
 
     // ---- 时效统计（/api/debug/sweep 暴露）----
     private long _sweepRounds, _sweepOverruns, _sweepLastMs, _sweepMaxMs, _sweepLastCount;
     private DateTime _sweepLastRoundAt = DateTime.MinValue;
 
-    /// <summary>当前快照缓存中"最老一条"的年龄(ms)：即客户端能拿到的最差时效</summary>
-    public (long oldestAgeMs, long newestAgeMs, int entries) SweepCacheAge()
+    /// <summary>
+    /// 当前快照缓存中"最老一条"的年龄(ms)：即客户端能拿到的最差时效。
+    /// 注意排除 staleSecs 之前就没再更新过的条目（停牌/退市/无报价标的：扫描会对
+    /// quote.Kline==null 的股票 continue，这类条目年龄会无限增长，若不剔除会让
+    /// 指标常驻几十秒，与真实时效完全脱钩）。stale 计数单独返回。
+    /// </summary>
+    public (long oldestAgeMs, long newestAgeMs, int entries, int stale) SweepCacheAge(int staleSecs = 600)
     {
         DateTime nowLocal = DateTime.Now;
+        var staleCutoff = (long)staleSecs * 1000;
         lock (_intradayQuotesLock)
         {
-            if (_intradayQuotes.Count == 0) return (-1, -1, 0);
+            if (_intradayQuotes.Count == 0) return (-1, -1, 0, 0);
             long oldest = long.MinValue, newest = long.MaxValue;
+            var stale = 0;
             foreach (var e in _intradayQuotes.Values)
             {
                 var age = (long)(nowLocal - e.Ts).TotalMilliseconds;
-                if (age > oldest) oldest = age;
                 if (age < newest) newest = age;
+                if (age > staleCutoff) { stale++; continue; }
+                if (age > oldest) oldest = age;
             }
-            return (oldest, newest, _intradayQuotes.Count);
+            if (oldest == long.MinValue) oldest = -1;
+            return (oldest, newest, _intradayQuotes.Count, stale);
         }
     }
 
     public Dictionary<string, object?> SweepStats()
     {
-        var (oldest, newest, entries) = SweepCacheAge();
+        var (oldest, newest, entries, stale) = SweepCacheAge();
         return new Dictionary<string, object?>
         {
             ["interval_ms"] = SweepIntervalMs,
             ["parallelism"] = SweepParallelism,
+            ["batch"] = SweepBatch,
             ["force"] = SweepForce,
+            ["pool"] = SweepUseRtPool ? "rt" : "main",
             ["rounds"] = Interlocked.Read(ref _sweepRounds),
             ["overruns"] = Interlocked.Read(ref _sweepOverruns),
             ["last_ms"] = Interlocked.Read(ref _sweepLastMs),
@@ -1711,6 +1819,7 @@ public class MarketDataService : IDisposable
             ["cache_oldest_age_ms"] = oldest,
             ["cache_newest_age_ms"] = newest,
             ["cache_entries"] = entries,
+            ["cache_stale"] = stale,
             ["p50_bound_ms"] = SweepIntervalMs + Interlocked.Read(ref _sweepLastMs),
         };
     }
@@ -1719,41 +1828,63 @@ public class MarketDataService : IDisposable
     {
         lock (_aggLock)
         {
-            if (!_agg.TryGetValue(code, out var st))
-            {
-                _agg[code] = st = new AggState();
-            }
-            if (st.Day != ts.Date) // 跨日重置
-            {
-                st.Day = ts.Date;
-                st.Bars.Clear();
-                st.Cur = null;
-                st.LastCumVol = -1;
-                st.LastCumAmt = -1;
-            }
-            if (price <= 0) return; // 停牌/异常帧
-            var minute = new DateTime(ts.Year, ts.Month, ts.Day, ts.Hour, ts.Minute, 0);
-            if (st.Cur == null || st.Cur.Minute != minute)
-            {
-                if (st.Cur != null && st.Cur.Minute < minute)
-                {
-                    st.Bars.Add(st.Cur); // 分钟翻转: 归档上一根
-                }
-                st.Cur = new AggBar
-                {
-                    Minute = minute,
-                    Open = price, High = price, Low = price, Close = price,
-                };
-            }
-            var c = st.Cur;
-            if (price > c.High) c.High = price;
-            if (price < c.Low) c.Low = price;
-            c.Close = price;
-            if (st.LastCumVol >= 0 && cumVol >= st.LastCumVol) c.Volume += cumVol - st.LastCumVol;
-            if (st.LastCumAmt >= 0 && cumAmt >= st.LastCumAmt) c.Amount += cumAmt - st.LastCumAmt;
-            st.LastCumVol = cumVol;
-            st.LastCumAmt = cumAmt;
+            ApplyAgg(code, price, cumVol, cumAmt, ts);
         }
+    }
+
+    /// <summary>
+    /// 整批喂入聚合器：一把锁处理 80 只。原实现逐只 lock(_aggLock)，
+    /// 扫描 45 批并发时每轮 3600 次锁争用——这才是单轮 400-900ms 的真凶
+    /// （同批 80 只的重点是裸请求只要 25ms，说明时间全耗在锁排队上）。
+    /// </summary>
+    private void FeedAggBatch(List<(string Code, double Price, double CumVol, double CumAmt)> items, DateTime ts)
+    {
+        lock (_aggLock)
+        {
+            foreach (var it in items)
+            {
+                ApplyAgg(it.Code, it.Price, it.CumVol, it.CumAmt, ts);
+            }
+        }
+    }
+
+    /// <summary>聚合器单条更新（调用方必须已持有 _aggLock）</summary>
+    private void ApplyAgg(string code, double price, double cumVol, double cumAmt, DateTime ts)
+    {
+        if (!_agg.TryGetValue(code, out var st))
+        {
+            _agg[code] = st = new AggState();
+        }
+        if (st.Day != ts.Date) // 跨日重置
+        {
+            st.Day = ts.Date;
+            st.Bars.Clear();
+            st.Cur = null;
+            st.LastCumVol = -1;
+            st.LastCumAmt = -1;
+        }
+        if (price <= 0) return; // 停牌/异常帧
+        var minute = new DateTime(ts.Year, ts.Month, ts.Day, ts.Hour, ts.Minute, 0);
+        if (st.Cur == null || st.Cur.Minute != minute)
+        {
+            if (st.Cur != null && st.Cur.Minute < minute)
+            {
+                st.Bars.Add(st.Cur); // 分钟翻转: 归档上一根
+            }
+            st.Cur = new AggBar
+            {
+                Minute = minute,
+                Open = price, High = price, Low = price, Close = price,
+            };
+        }
+        var c = st.Cur;
+        if (price > c.High) c.High = price;
+        if (price < c.Low) c.Low = price;
+        c.Close = price;
+        if (st.LastCumVol >= 0 && cumVol >= st.LastCumVol) c.Volume += cumVol - st.LastCumVol;
+        if (st.LastCumAmt >= 0 && cumAmt >= st.LastCumAmt) c.Amount += cumAmt - st.LastCumAmt;
+        st.LastCumVol = cumVol;
+        st.LastCumAmt = cumAmt;
     }
 
     /// <summary>聚合器分钟线快照(盘中当日路径); 该股无数据返回 null</summary>
