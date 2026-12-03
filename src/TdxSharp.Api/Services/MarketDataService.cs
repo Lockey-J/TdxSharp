@@ -3461,9 +3461,13 @@ public class MarketDataService : IDisposable
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var rows = await GetInstrumentsAsync("stock", ct);
+        // 北交所(.BJ)必须纳入: 原先排除后本地表不覆盖北交所, TSP 每次请求都回源实时拉
+        // GBBQ, 而北交所 GBBQ 服务器不响应(单只 >25s 无返回), 20 只一批直接撞 120s 超时
+        // (2026-12-03 实测 TSP 262-265 批连续超时, 每批精确 121s, 280 批跑不完)。
+        // 纳入后即使拿不到事件, 也会以"已扫描 + no_events"覆盖, 请求走本地表毫秒级。
         var symbols = rows
             .Select(r => RowStr(r, "symbol"))
-            .Where(s => !s.EndsWith(".BJ"))
+            .Where(s => !string.IsNullOrEmpty(s))
             .ToList();
         if (symbols.Count == 0)
         {
@@ -3752,6 +3756,14 @@ public class MarketDataService : IDisposable
     private async Task<(DateTime Time, DateTime CoveredFrom, List<AdjEvent> Events)> FetchAdjEventsAsync(
         string symbol, DateTime? start)
     {
+        // 北交所(.BJ)不进 GBBQ 协议层: 该市场号发 GBBQ 帧后服务器不响应, 超时后连接
+        // 进入半死状态(发帧无应答), 后续同 slot 请求全部"闸门等待超时(池阻塞)",
+        // 一次 20 只并发能把池拖瘫(2026-12-03 实测 slot 94 连续阻塞)。
+        // 直接返回空: 落库会记为"已扫描 + no_events", TSP 请求走本地表毫秒级。
+        if (symbol.EndsWith(".BJ", StringComparison.OrdinalIgnoreCase))
+        {
+            return (DateTime.UtcNow, DateTime.MinValue, new List<AdjEvent>());
+        }
         try
         {
             var today = DateTime.Today;
@@ -3762,7 +3774,11 @@ public class MarketDataService : IDisposable
                 : 2600;
             var coveredFrom = today.AddDays(-count);
             var (code, _) = ParseSymbol(symbol);
-            var gbbq = await SendAsync(c => c.GetGbbqAsync(code, CancellationToken.None), CancellationToken.None);
+            // GBBQ 短超时 + 不重试: 北交所 GBBQ 服务器不响应, 走默认 20s×3 次重试时单只
+            // 就要 60s+, 20 只一批(并发)仍会撞 TSP 的 120s 批超时。8s 足够覆盖正常标的
+            // (主板实测 <1s), 拿不到就当无事件, 由每日落库重试, 不拖累整批同步。
+            var gbbq = await SendAsync(c => c.GetGbbqAsync(code, CancellationToken.None), CancellationToken.None,
+                timeoutSec: 8, retries: 0);
             var events = gbbq.List
                 .Where(g => g.IsXRXD())
                 .Select(g => g.XrxD())
@@ -3840,10 +3856,14 @@ public class MarketDataService : IDisposable
         }
         catch (Exception e)
         {
-            // 失败短缓存 5 分钟(近似立即过期), 避免反复打失败请求又不至于长时间拿不到数据
+            // 失败短缓存 5 分钟(近似立即过期), 避免反复打失败请求又不至于长时间拿不到数据。
+            // CoveredFrom 必须是 MinValue: 外层 GetAdjEventsCachedAsync 用
+            // `coveredFrom <= needFrom` 判命中, 写 MaxValue 会永远不命中 → while 里
+            // TryRemove 后立即重建, 变成无限重试(北交所 GBBQ 不响应时请求永不返回,
+            // 2026-12-03 TSP 262 批起每批精确 121s 超时即由此放大)。
             _logger.LogWarning("adj_factor {Sym} 拉取失败(5 分钟后重试): {Msg}", symbol, e.Message);
             return (DateTime.UtcNow - AdjCacheTtl + TimeSpan.FromMinutes(5),
-                DateTime.MaxValue, new List<AdjEvent>());
+                DateTime.MinValue, new List<AdjEvent>());
         }
     }
 
