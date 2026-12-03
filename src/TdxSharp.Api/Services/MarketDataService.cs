@@ -1874,16 +1874,18 @@ public class MarketDataService : IDisposable
                 st.Bars.Add(st.Cur); // 分钟翻转: 归档上一根
                 // 补齐跳过的分钟（扫描轮偶发失败/连接踢线会跳过整分钟）。
                 // 用上一根收盘价填 O/H/L/C、量 0，与上游历史分钟的口径一致；
-                // 上限 240 根防止跨日/长时间中断时补出海量垃圾 bar。
-                var gap = st.Cur.Minute.AddMinutes(1);
-                for (var i = 0; gap < minute && i < 240; i++, gap = gap.AddMinutes(1))
+                // 必须按**交易所分钟网格**推进：11:30 的下一根是 13:01，不是 11:31，
+                // 直接 +1 分钟会在午休补出 11:31-12:59 共 89 根垃圾 bar。
+                var gap = NextSessionMinute(st.Cur.Minute);
+                for (var i = 0; gap.HasValue && gap.Value < minute && i < 240; i++)
                 {
                     st.Bars.Add(new AggBar
                     {
-                        Minute = gap,
+                        Minute = gap.Value,
                         Open = st.Cur.Close, High = st.Cur.Close,
                         Low = st.Cur.Close, Close = st.Cur.Close,
                     });
+                    gap = NextSessionMinute(gap.Value);
                 }
             }
             st.Cur = new AggBar
@@ -1900,6 +1902,25 @@ public class MarketDataService : IDisposable
         if (st.LastCumAmt >= 0 && cumAmt >= st.LastCumAmt) c.Amount += cumAmt - st.LastCumAmt;
         st.LastCumVol = cumVol;
         st.LastCumAmt = cumAmt;
+    }
+
+    /// <summary>
+    /// 下一个连续竞价分钟（A 股分钟 K 网格：09:31-11:30 + 13:01-15:00，共 240 根）。
+    /// 11:30 的下一根是 13:01；越过 15:00 返回 null（不再补）。
+    /// 零成交分钟补空必须用它推进，否则午休会被填上 11:31-12:59 的假 bar。
+    /// </summary>
+    private static DateTime? NextSessionMinute(DateTime m)
+    {
+        var t = m.TimeOfDay;
+        if (t >= new TimeSpan(11, 30, 0) && t < new TimeSpan(13, 1, 0))
+        {
+            return m.Date.AddHours(13).AddMinutes(1);
+        }
+        if (t >= new TimeSpan(15, 0, 0))
+        {
+            return null;
+        }
+        return m.AddMinutes(1);
     }
 
     /// <summary>
@@ -2322,12 +2343,46 @@ public class MarketDataService : IDisposable
             {
                 return new List<object>(); // 非交易日等场景：空分钟线
             }
-            var klines = TradeMessage.MergeKlines(trades)
-                .Where(k => k.Volume > 0)
-                .ToList();
-            var list = new List<object>();
+            var klines = TradeMessage.MergeKlines(trades);
+            // 零成交分钟同样要出 bar：分笔合成天生只覆盖**有成交**的分钟
+            // (002694 盘中只 54/110 根、002327 缺 7 根, 全是零成交分钟), 而历史
+            // 分时是 240 根恒定(12-02 的 240 根里 002694 有 121 根量 0)。两条路径
+            // 口径必须一致, 否则 TSP 体检按 240 根判缺口, 这些根永远补不回来。
+            // 补法: 按交易所分钟网格推进, 缺口用上一根收盘价 + 量 0。
+            var list = new List<object>(klines.Count + 8);
+            DateTime? lastMinute = null;
+            var prevClose = 0.0;
+            // 补空上限：只能是"已经发生过"的分钟。分笔序列里带收盘占位记录
+            // (时间戳 15:00) 时，若不封顶会把 11:25-14:59 的**未来**分钟全填成
+            // 0 量假根(实测 600519 盘中返回 241 根里 125 根假根)。
+            var cap = DateTime.Now;
+            cap = new DateTime(cap.Year, cap.Month, cap.Day, cap.Hour, cap.Minute, 0);
             foreach (var k in klines)
             {
+                var minute = new DateTime(k.Time.Year, k.Time.Month, k.Time.Day, k.Time.Hour, k.Time.Minute, 0);
+                if (minute > cap)
+                {
+                    continue; // 收盘/盘后占位记录，当日尚未发生
+                }
+                if (lastMinute.HasValue)
+                {
+                    var gap = NextSessionMinute(lastMinute.Value);
+                    for (var i = 0; gap.HasValue && gap.Value < minute && gap.Value <= cap && i < 240; i++)
+                    {
+                        list.Add(new
+                        {
+                            symbol,
+                            datetime = gap.Value.ToString("yyyy-MM-dd HH:mm:ss"),
+                            open = prevClose,
+                            high = prevClose,
+                            low = prevClose,
+                            close = prevClose,
+                            volume = 0,
+                            amount = 0.0,
+                        });
+                        gap = NextSessionMinute(gap.Value);
+                    }
+                }
                 list.Add(new
                 {
                     symbol,
@@ -2339,6 +2394,8 @@ public class MarketDataService : IDisposable
                     volume = k.Volume,
                     amount = k.Amount,
                 });
+                lastMinute = minute;
+                prevClose = k.Close;
             }
             return list;
         }
