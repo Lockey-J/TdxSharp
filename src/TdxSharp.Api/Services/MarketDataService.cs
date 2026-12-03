@@ -882,6 +882,10 @@ public class MarketDataService : IDisposable
             }
             foreach (var kv in cached)
             {
+                // 只收规范形态(600519.SH)：/api/realtime 允许裸码/带前缀(sh600519)查询，
+                // 那些别名也会进 _intradayQuotes，若不过滤就会在全市场快照里出现重复标的
+                // (实测 realtime_all 曾混入 'sh600519' 与 '600519' 两条贵州茅台)。
+                if (!IsCanonicalSymbol(kv.Key)) continue;
                 merged[kv.Key] = FormatRealtimeRow(kv.Key, kv.Value.Q, null,
                     new DateTimeOffset(kv.Value.Ts).ToUnixTimeMilliseconds());
             }
@@ -1093,30 +1097,11 @@ public class MarketDataService : IDisposable
         // 行情时间戳（毫秒，北京墙钟）：TSP 契约字段 quote_ts 的来源，
         // 用于自选列表"更新时间"显示与新鲜度判定。通达信报价帧的 ServerTime
         // 为未解析保留字段（格式不可靠），用拉取时刻代替。
-        // 名称字典（标的维表，供 TSP realtime 契约的可选 name 字段）
-        Dictionary<string, string>? names = null;
-        try
-        {
-            names = new Dictionary<string, string>();
-            foreach (var x in await GetInstrumentsAsync("stock", ct))
-            {
-                var nm2 = NameOf(x);
-                var sym2 = SymOf(x);
-                if (nm2 != null && sym2 != null)
-                {
-                    names[sym2] = nm2;
-                }
-            }
-        }
-        catch
-        {
-            // 维表失败时 name 置空（契约允许缺失置 null）
-        }
+        // 名称由 FormatRealtimeRow 统一从 _nameIndex 解析(与缓存路径同一口径)，
+        // 不再每次兜底都重建一份 5500 条字典。
         for (int i = 0; i < quotes.Count && i < pending.Count; i++)
         {
-            string? nm2 = null;
-            names?.TryGetValue(pending[i], out nm2);
-            list.Add(FormatRealtimeRow(pending[i], quotes[i], nm2, ts));
+            list.Add(FormatRealtimeRow(pending[i], quotes[i], null, ts));
             // 兜底结果写回快照缓存: 非交易时段缓存超期后由兜底重建,
             // 重新获得 2h 直供窗口(深夜/早盘不再逐波拨号)。
             if (quotes[i] != null)
@@ -1215,10 +1200,87 @@ public class MarketDataService : IDisposable
         }
     }
 
+    // 名称索引 (2026-12-03): realtime / realtime_all 原先只在"上游现拉"那条分支查维表，
+    // 命中盘中缓存的路径一律 `FormatRealtimeRow(..., null, ...)` → 第一次请求有 name，
+    // 之后全部变 null（用户实测现象）。名称源自 instruments（启动预热 + 24h 缓存，
+    // 本身不再打上游），这里做一层符号→名称的惰性索引，缓存路径也能给出 name。
+    private Dictionary<string, string>? _nameIndex;
+    /// <summary>6 位代码 → 名称。网页调试常传裸码/带前缀(sh600519)，与维表键(600519.SH)不同形态。</summary>
+    private Dictionary<string, string>? _nameIndexByCode;
+    private DateTime _nameIndexTime = DateTime.MinValue;
+    private readonly object _nameIndexLock = new();
+
+    private Dictionary<string, string>? BuildNameIndex()
+    {
+        var src = _instrumentsStockCache;
+        if (src == null) return null;
+        var idx = new Dictionary<string, string>(src.Count, StringComparer.Ordinal);
+        var byCode = new Dictionary<string, string>(src.Count, StringComparer.Ordinal);
+        foreach (var x in src)
+        {
+            var sym = SymOf(x);
+            var nm = NameOf(x);
+            if (!string.IsNullOrEmpty(sym) && !string.IsNullOrEmpty(nm))
+            {
+                idx[sym] = nm;
+                var digits = new string(sym.Where(char.IsDigit).ToArray());
+                if (digits.Length >= 6)
+                {
+                    byCode.TryAdd(digits[^6..], nm);
+                }
+            }
+        }
+        _nameIndex = idx;
+        _nameIndexByCode = byCode;
+        _nameIndexTime = DateTime.UtcNow;
+        return idx;
+    }
+
+    /// <summary>取标的名称（缓存路径同样要能给出 name）；维表未就绪返回 null。</summary>
+    private string? LookupName(string symbol)
+    {
+        if (string.IsNullOrEmpty(symbol)) return null;
+        var stale = DateTime.UtcNow - _nameIndexTime > TimeSpan.FromMinutes(6);
+        var idx = _nameIndex;
+        if (idx == null || stale)
+        {
+            lock (_nameIndexLock)
+            {
+                if (_nameIndex == null || DateTime.UtcNow - _nameIndexTime > TimeSpan.FromMinutes(6))
+                {
+                    idx = BuildNameIndex();
+                }
+                else
+                {
+                    idx = _nameIndex;
+                }
+            }
+        }
+        if (idx == null) return null;
+        if (idx.TryGetValue(symbol, out var nm)) return nm;
+        // 裸码 / 带前缀形态：退化成 6 位代码查找
+        var d = new string(symbol.Where(char.IsDigit).ToArray());
+        var byCode = _nameIndexByCode;
+        return d.Length >= 6 && byCode != null && byCode.TryGetValue(d[^6..], out var nm2) ? nm2 : null;
+    }
+
+    /// <summary>是否规范标的形态（600519.SH / 000001.SZ / 920992.BJ），用于过滤别名。</summary>
+    private static bool IsCanonicalSymbol(string? s)
+    {
+        if (s is null || s.Length != 9 || s[6] != '.') return false;
+        for (var i = 0; i < 6; i++)
+        {
+            if (!char.IsDigit(s[i])) return false;
+        }
+        return (s[7] is 'S' && s[8] is 'H') || (s[7] is 'S' && s[8] is 'Z')
+            || (s[7] is 'B' && s[8] is 'J');
+    }
+
     // realtime 契约行构造（realtime/realtime_all/盘中缓存路径共用）
     private object FormatRealtimeRow(string symbol, Quote q, string? nm, long ts)
     {
         var k = q.Kline;
+        nm ??= LookupName(symbol);
         var changePct = k.Last != 0 ? (k.Close - k.Last) / k.Last : 0;
         var amplitude = k.Last != 0 ? (k.High - k.Low) / k.Last : 0;
         // 换手率 (2026-11-26): 成交股数/流通股本, 小数制 (TSP 契约, fuyao 同口径)。
