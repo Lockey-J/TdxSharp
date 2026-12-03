@@ -165,6 +165,23 @@ crontab -e
 30 6 * * * systemctl restart tdxsharp-api
 ```
 
+分钟缓存（`/api/minute`、`/api/full_minute`）容量与命中率：
+
+```ini
+[Service]
+Environment=TDX_MINUTE_CACHE_MAX=8000        # 条目上限，默认 8000（全市场 5400 + 历史窗口）
+Environment=TDX_MINUTE_TODAY_TTL_MS=8000     # 当日 TTL（交易中），须 > TSP 修复轮间隔
+Environment=TDX_MINUTE_FANOUT=64             # 单请求内标的并发
+# Environment=TDX_MINUTE_CACHE=0             # 仅压测：完全绕过缓存
+```
+
+`curl -s http://127.0.0.1:8090/api/debug/minutecache` 可看命中率/条目数/淘汰数/当前时段。
+判定：稳态 `hit_rate` 应 >95%、`evicted` 不持续增长。命中率低通常是容量不足，
+或请求形态（裸码 / 带后缀 / 窗口）产生了两套缓存键。
+
+注意容量曾固定 3000（< 全市场 5400）且按写入时间淘汰，结果当日条目被自己的
+一轮全市场轮询挤掉，表现为"缓存好像没生效、每请求 300ms+"。
+
 ## 5. 更新部署流程（含关键教训）
 
 ```bash

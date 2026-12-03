@@ -1695,10 +1695,31 @@ public class MarketDataService : IDisposable
         public List<object> Rows { get; set; } = null!;
         public DateTime Ts { get; set; }
         public DateTime DataDate { get; set; }
+        /// <summary>写入时的交易时段阶段(见 MinutePhase)。阶段切换(午休→下午)后该条目必须作废。</summary>
+        public int Phase { get; set; }
     }
     private readonly Dictionary<string, MinuteCacheEntry> _minuteCache = new();
     private readonly object _minuteCacheLock = new();
-    private const int MinuteCacheMax = 3000;
+    /// <summary>
+    /// 分钟缓存容量, 默认 8000(全市场 5400 + 历史窗口)。
+    /// 曾固定 3000 且按 Ts 淘汰: 当日条目正好是全市场热集, 一轮全市场扫描就能把正在被
+    /// TSP 轮询的当日条目挤掉 → 下一轮 100% 冷取, 表现为"缓存好像完全没生效, 每请求
+    /// 300ms+"(2026-12-03 实测 10 只里 4 只二次请求仍 400ms)。env TDX_MINUTE_CACHE_MAX 可调。
+    /// </summary>
+    private static readonly int MinuteCacheMax = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_MINUTE_CACHE_MAX"), out var mcm) && mcm > 0
+            ? mcm : 8000,
+        512, 40000);
+
+    // 缓存命中/未命中计数, 供 /api/debug/minutecache 观察(TSP 轮询下命中率应 >95%)
+    private long _minuteCacheHit, _minuteCacheMiss, _minuteCacheEvict;
+
+    /// <summary>
+    /// 最近交易日解析缓存: 无 date / 单日窗口都要先知道"哪天", 原先每次请求打一次日 K
+    /// (60ms 级 RTT)。交易日一天只变一次, 盘中 60s 缓存足够。
+    /// </summary>
+    private readonly Dictionary<string, (DateTime Day, DateTime Ts)> _latestDayCache = new();
+    private readonly object _latestDayLock = new();
     /// <summary>
     /// 分钟缓存总开关: TDX_MINUTE_CACHE=0 时完全绕过(不读不写), 用于压测测真实上游吞吐。
     /// 默认开启。关闭后 GetMinuteOneAsync 的 cacheable 恒 false, 也不会污染缓存。
@@ -1724,6 +1745,45 @@ public class MarketDataService : IDisposable
         var n = DateTime.Now;
         return n.DayOfWeek is >= DayOfWeek.Monday and <= DayOfWeek.Friday
             && n.Hour * 60 + n.Minute is >= 555 and <= 905; // 9:15-15:05
+    }
+
+    /// <summary>
+    /// 当日分钟线所处阶段: 0 盘前 / 1 上午 / 2 午休 / 3 下午 / 4 收盘后 / 5 非交易日。
+    /// 午休与收盘后数据已定格(不会再变), 缓存可以给 24h; 交易中只能给 8s。
+    /// </summary>
+    private static int MinutePhase()
+    {
+        var n = DateTime.Now;
+        if (n.DayOfWeek is < DayOfWeek.Monday or > DayOfWeek.Friday) return 5;
+        var m = n.Hour * 60 + n.Minute;
+        if (m < 555) return 0;
+        if (m <= 690) return 1;   // 9:15-11:30
+        if (m < 780) return 2;    // 11:31-12:59 午休
+        if (m < 900) return 3;    // 13:00-14:59
+        return 4;                 // 15:00 之后
+    }
+
+    /// <summary>该阶段当日分钟线是否已定格(午休/收盘后/非交易日不再变化)</summary>
+    private static bool MinuteFrozenIn(int phase) => phase is 2 or 4 or 5;
+
+    /// <summary>最近交易日解析(带缓存): 无 date 形态的请求不再每次都打一次日 K。</summary>
+    private async Task<DateTime> ResolveLatestTradeDay(string code, CancellationToken ct)
+    {
+        var ttl = MinuteFrozenIn(MinutePhase()) ? TimeSpan.FromHours(24) : TimeSpan.FromSeconds(60);
+        lock (_latestDayLock)
+        {
+            if (_latestDayCache.TryGetValue(code, out var ent) && DateTime.Now - ent.Ts < ttl)
+            {
+                return ent.Day;
+            }
+        }
+        var day = await GetLatestTradeDay(code, ct);
+        lock (_latestDayLock)
+        {
+            if (_latestDayCache.Count > 12000) _latestDayCache.Clear();
+            _latestDayCache[code] = (day, DateTime.Now);
+        }
+        return day;
     }
 
     // ---------- 盘中全市场快照扫描 → 分钟线聚合器 (2026-11-27) ----------
@@ -1856,6 +1916,36 @@ public class MarketDataService : IDisposable
             ["cache_entries"] = entries,
             ["cache_stale"] = stale,
             ["p50_bound_ms"] = SweepIntervalMs + Interlocked.Read(ref _sweepLastMs),
+        };
+    }
+
+    /// <summary>分钟缓存运行态: 命中率低/淘汰多说明容量不够或 key 口径不一。</summary>
+    public Dictionary<string, object?> MinuteCacheStats()
+    {
+        var hit = Interlocked.Read(ref _minuteCacheHit);
+        var miss = Interlocked.Read(ref _minuteCacheMiss);
+        var total = hit + miss;
+        int entries, todayEntries;
+        lock (_minuteCacheLock)
+        {
+            entries = _minuteCache.Count;
+            todayEntries = _minuteCache.Count(x => x.Value.DataDate == DateTime.Today);
+        }
+        return new Dictionary<string, object?>
+        {
+            ["enabled"] = MinuteCacheEnabled,
+            ["max"] = MinuteCacheMax,
+            ["entries"] = entries,
+            ["today_entries"] = todayEntries,
+            ["hit"] = hit,
+            ["miss"] = miss,
+            ["hit_rate"] = total == 0 ? "-" : $"{(double)hit / total:P1}",
+            ["evicted"] = Interlocked.Read(ref _minuteCacheEvict),
+            ["today_ttl_ms"] = _minuteTodayTtlMs,
+            ["phase"] = MinutePhase(),
+            ["frozen"] = MinuteFrozenIn(MinutePhase()),
+            ["in_session"] = IsInSession(),
+            ["latest_day_cached"] = _latestDayCache.Count,
         };
     }
 
@@ -2037,6 +2127,48 @@ public class MarketDataService : IDisposable
     }
 
     /// <summary>
+    /// 聚合器里没有该股状态时，用兜底路径刚拿到的"当日整段"直接种进去。
+    /// 盘中重启(或 13:01 午后开盘)后聚合器是空的，若不种，每只股票的首个整日请求
+    /// 都要走一次分笔合成(0.3-0.4s: 每页 250ms 间隔)，全市场 5400 只就是一次
+    /// 5400×0.4s/64 ≈ 34s 的上游冲击。种进去之后 Clear 后续请求直接零 RTT。
+    /// 只在该股确实无状态时种，不覆盖扫描线程已经写好的数据；
+    /// 且要求数据新鲜(尾根在 3 分钟内)，避免把陈旧快照当成当前状态。
+    /// </summary>
+    private void SeedAggState(string code, List<MinuteRow> rows)
+    {
+        if (rows.Count == 0) return;
+        var last = rows[^1];
+        if (last.Time < DateTime.Now.AddMinutes(-3)) return;
+        lock (_aggLock)
+        {
+            if (_agg.TryGetValue(code, out var exist) && (exist.Cur != null || exist.Bars.Count > 0))
+            {
+                return;
+            }
+            var st = new AggState { Day = last.Time.Date };
+            for (var i = 0; i < rows.Count - 1; i++)
+            {
+                var r = rows[i];
+                st.Bars.Add(new AggBar
+                {
+                    Minute = r.Time,
+                    Open = r.Open, High = r.High, Low = r.Low, Close = r.Close,
+                    Volume = r.Volume, Amount = r.Amount,
+                });
+            }
+            st.Cur = new AggBar
+            {
+                Minute = last.Time,
+                Open = last.Open, High = last.High, Low = last.Low, Close = last.Close,
+                Volume = last.Volume, Amount = last.Amount,
+            };
+            // LastCumVol/Amt 保持 -1：下一次快照到达时只建立累计量基线、不加差额，
+            // 该分钟的量只损失"种入时刻→下一快照"这一小段(<1s)，不影响后续分钟。
+            _agg[code] = st;
+        }
+    }
+
+    /// <summary>
     /// 把兜底路径拿到的"当日开盘至今"整段数据回填进聚合器前段。
     /// 盘中重启后聚合器从重启时刻才开始累积，若不回填，当日请求只能拿到尾段
     /// （2026-12-03 11:25 重启后 /api/minute?date=今日 只回 7 根 11:25-11:31）。
@@ -2076,20 +2208,58 @@ public class MarketDataService : IDisposable
     private async Task<(List<object> Rows, bool FromCache)> GetMinuteOneAsync(string symbol, DateTime? date,
         DateTime? startTime, DateTime? endTime, CancellationToken ct, bool wantFullDay = true)
     {
-        // 缓存: 仅单日模式(date 有值且无窗口)。当日 TTL 必须**大于** TSP 修复轮轮询间隔
-        // (depth5 轮 3s / minute 轮 7.5s), 否则下一轮到达时条目必然过期、缓存永不命中——
-        // 曾因 TTL 2.5s < 3s 导致修复轮 100% 冷取(~800ms/次, 2026-11-27 修正)。
-        // 分钟 K 本身 60s 一根, 默认 8s 数据年龄无影响; env TDX_MINUTE_TODAY_TTL_MS 可调。
+        // 入参归一化: 对外有三种形态, 缓存键必须有统一口径。
+        // 1) 不传 date/窗口 = 最近交易日（网页调试与 TSP 某些轮次都是这个形态）——
+        //    原先完全不能缓存, 每次都要一次日 K(取哪天) + 一次分时/分笔 RTT, 实测 61-68ms
+        //    且随上游抖动到 400ms。
+        // 2) start==end 的单日窗口 = 单日（TSP minute 数据集透传的就是窗口形态,
+        //    原先 cacheable 恒 false → 每个请求必然冷取）。
+        if (!date.HasValue && !startTime.HasValue && !endTime.HasValue)
+        {
+            var (c0, _) = ParseSymbol(symbol);
+            date = await ResolveLatestTradeDay(c0, ct);
+        }
+        else if (!date.HasValue && startTime.HasValue && endTime.HasValue
+                 && startTime.Value.Date == endTime.Value.Date)
+        {
+            date = startTime.Value.Date;
+            startTime = null;
+            endTime = null;
+        }
+
+        // 缓存时机: 当日 TTL 必须**大于** TSP 修复轮轮询间隔(depth5 轮 3s / minute 轮 7.5s),
+        // 否则下一轮到达时条目必然过期、缓存永不命中——曾因 TTL 2.5s < 3s 导致修复轮
+        // 100% 冷取(~800ms/次, 2026-11-27 修正)。分钟 K 本身 60s 一根, 默认 8s 数据年龄
+        // 无影响; env TDX_MINUTE_TODAY_TTL_MS 可调。午休/收盘后已定格 → 24h。
         // 历史 24h(数据不变)。
-        var cacheable = MinuteCacheEnabled && date.HasValue && !startTime.HasValue && !endTime.HasValue;
+        var phase = MinutePhase();
+        string? key = null;
+        if (MinuteCacheEnabled)
+        {
+            if (date.HasValue && !startTime.HasValue && !endTime.HasValue)
+            {
+                key = $"minute:{symbol}:{date:yyyyMMdd}";
+            }
+            else
+            {
+                var ws = (startTime ?? endTime)?.Date;
+                var we = (endTime ?? startTime)?.Date;
+                if (ws.HasValue || we.HasValue)
+                {
+                    key = $"minute:{symbol}:{(ws ?? we):yyyyMMdd}-{(we ?? ws):yyyyMMdd}";
+                }
+            }
+        }
         // 盘中当日: 快照扫描聚合器优先(数据年龄 ≤ 扫描周期 ~0.5s, 零 RTT)——
         // TSP 3s 修复轮直接命中, 全市场 2s 级覆盖; 聚合器无该股(停牌/扫描失败)
         // 才回退缓存/分笔合成路径。
-        if (cacheable && date!.Value.Date == DateTime.Today && IsInSession())
+        // 注意多日窗口形态 date 为 null(窗口未归一化成单日), 不能直接 date!.Value。
+        if (key != null && date.HasValue && date.Value.Date == DateTime.Today && IsInSession())
         {
             var agg = TryGetAggRows(symbol);
             if (agg is { Count: > 0 } && agg[0].Time <= OpenBoundary(DateTime.Today))
             {
+                Interlocked.Increment(ref _minuteCacheHit);
                 return (ToObjects(agg), true);
             }
             if (agg is { Count: > 0 })
@@ -2114,26 +2284,49 @@ public class MarketDataService : IDisposable
                 return (ToObjects(agg), true);
             }
         }
-        string? key = cacheable ? $"minute:{symbol}:{date:yyyyMMdd}" : null;
         if (key != null)
         {
             lock (_minuteCacheLock)
             {
                 if (_minuteCache.TryGetValue(key, out var ent))
                 {
-                    // 当日: 盘中短 TTL(聚合器为主数据源); 收盘后数据定格(分时图补齐) → 24h
-                    var ttl = ent.DataDate == DateTime.Today && IsInSession()
-                        ? TimeSpan.FromMilliseconds(_minuteTodayTtlMs)
-                        : TimeSpan.FromHours(24);
-                    if (DateTime.Now - ent.Ts < ttl)
+                    // 当日: 时段未变 → 交易中短 TTL / 定格段(午休、收盘后) 24h;
+                    // 时段已切换(如 11:30 写入的条目被 13:00 读到) → 直接作废,
+                    // 否则午休定格的 121 根会被下午继续命中。
+                    if (ent.DataDate == DateTime.Today)
                     {
+                        if (ent.Phase == phase)
+                        {
+                            var ttl = MinuteFrozenIn(phase)
+                                ? TimeSpan.FromHours(24)
+                                : TimeSpan.FromMilliseconds(_minuteTodayTtlMs);
+                            if (DateTime.Now - ent.Ts < ttl)
+                            {
+                                Interlocked.Increment(ref _minuteCacheHit);
+                                return (ent.Rows, true);
+                            }
+                        }
+                    }
+                    else if (DateTime.Now - ent.Ts < TimeSpan.FromHours(24))
+                    {
+                        Interlocked.Increment(ref _minuteCacheHit);
                         return (ent.Rows, true);
                     }
                 }
             }
         }
+        Interlocked.Increment(ref _minuteCacheMiss);
         var typed = await GetMinuteOneAsyncCore(symbol, date, startTime, endTime, ct);
         var rows = ToObjects(typed);
+        // 当日盘中: 顺手把整段种进聚合器，重启后不必逐只再补一次(见 SeedAggState)。
+        if (typed.Count > 0 && date.HasValue && date.Value.Date == DateTime.Today && IsInSession())
+        {
+            var code = AggKey(symbol);
+            if (code != null)
+            {
+                SeedAggState(code, typed);
+            }
+        }
         if (key != null && rows.Count > 0)
         {
             lock (_minuteCacheLock)
@@ -2142,16 +2335,26 @@ public class MarketDataService : IDisposable
                 {
                     Rows = rows,
                     Ts = DateTime.Now,
-                    DataDate = date!.Value,
+                    DataDate = (date ?? (endTime ?? startTime)?.Date) ?? DateTime.Today,
+                    Phase = phase,
                 };
                 if (_minuteCache.Count > MinuteCacheMax)
                 {
-                    // 容量控制: 删除最旧 1/4
-                    var oldest = _minuteCache.OrderBy(x => x.Value.Ts)
-                        .Take(_minuteCache.Count / 4).Select(x => x.Key).ToList();
-                    foreach (var k in oldest)
+                    // 容量控制: 优先淘汰**历史**条目。当日条目是全市场热集(5400 只),
+                    // 按 Ts 一刀切会把正在被 TSP 轮询的当日条目挤掉 → 下一轮必然冷取
+                    // (2026-12-03 实测 10 只里 4 只二次请求仍 400ms)。
+                    var victims = _minuteCache.Where(x => x.Value.DataDate != DateTime.Today)
+                        .OrderBy(x => x.Value.Ts).Take(Math.Max(_minuteCache.Count / 4, 1))
+                        .Select(x => x.Key).ToList();
+                    if (victims.Count == 0)
+                    {
+                        victims = _minuteCache.OrderBy(x => x.Value.Ts)
+                            .Take(Math.Max(_minuteCache.Count / 4, 1)).Select(x => x.Key).ToList();
+                    }
+                    foreach (var k in victims)
                     {
                         _minuteCache.Remove(k);
+                        Interlocked.Increment(ref _minuteCacheEvict);
                     }
                 }
             }

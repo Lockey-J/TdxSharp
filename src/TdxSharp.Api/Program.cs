@@ -761,6 +761,9 @@ app.MapGet("/api/debug/ex", (MarketDataService svc) => Results.Ok(svc.ExStatus()
 // DEBUG: 全市场快照扫描时效（周期/并发/每轮耗时/缓存最老年龄 → realtime 时效上限）
 app.MapGet("/api/debug/sweep", (MarketDataService svc) => Results.Ok(svc.SweepStats()));
 
+// DEBUG: 分钟缓存命中率/容量/时段(命中率低=容量不足或 key 口径不一致)
+app.MapGet("/api/debug/minutecache", (MarketDataService svc) => Results.Ok(svc.MinuteCacheStats()));
+
 // debug: 分笔翻页压测(复刻盘中当日分支: 1800 笔/页 + 页间间隔)
 app.MapGet("/api/debug/trade_stress", async (string symbols, int? interval_ms, int? max_pages,
     MarketDataService svc, CancellationToken ct) =>
