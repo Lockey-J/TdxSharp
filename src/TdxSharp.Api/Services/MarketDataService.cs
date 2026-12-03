@@ -1567,7 +1567,9 @@ public class MarketDataService : IDisposable
                             {
                                 var q = quotes[i];
                                 if (q?.Kline == null) continue;
-                                aggItems.Add((ParseSymbol(chunk[i]).Item1,
+                                var aggKey = AggKey(chunk[i]);
+                                if (aggKey == null) continue;
+                                aggItems.Add((aggKey,
                                     q.Kline.Close, q.Kline.Volume, q.Kline.Amount));
                                 quoteItems.Add((chunk[i].Trim(), q));
                             }
@@ -1870,6 +1872,19 @@ public class MarketDataService : IDisposable
             if (st.Cur != null && st.Cur.Minute < minute)
             {
                 st.Bars.Add(st.Cur); // 分钟翻转: 归档上一根
+                // 补齐跳过的分钟（扫描轮偶发失败/连接踢线会跳过整分钟）。
+                // 用上一根收盘价填 O/H/L/C、量 0，与上游历史分钟的口径一致；
+                // 上限 240 根防止跨日/长时间中断时补出海量垃圾 bar。
+                var gap = st.Cur.Minute.AddMinutes(1);
+                for (var i = 0; gap < minute && i < 240; i++, gap = gap.AddMinutes(1))
+                {
+                    st.Bars.Add(new AggBar
+                    {
+                        Minute = gap,
+                        Open = st.Cur.Close, High = st.Cur.Close,
+                        Low = st.Cur.Close, Close = st.Cur.Close,
+                    });
+                }
             }
             st.Cur = new AggBar
             {
@@ -1887,11 +1902,26 @@ public class MarketDataService : IDisposable
         st.LastCumAmt = cumAmt;
     }
 
-    /// <summary>聚合器分钟线快照(盘中当日路径); 该股无数据返回 null</summary>
-    private List<object>? TryGetAggRows(string symbol)
+    /// <summary>
+    /// 聚合器键：统一裸 6 位代码。
+    /// ParseSymbol 对 "600519.SH" 原样返回全串、对裸 "600519" 返回带前缀的 "sh600519"，
+    /// 两种写法互不命中——写入方(扫描, instruments 给的是带后缀形态)与读取方(请求参数)
+    /// 只要形态不同，聚合器就整个绕过，退到上游分时接口：多一次 RTT，且当日分时接口
+    /// 不返回零成交分钟，低流动性股照样缺根（2026-12-03 实测裸码请求即如此）。
+    /// </summary>
+    private static string? AggKey(string symbol)
     {
         string code;
         try { code = ParseSymbol(symbol).Item1; } catch { return null; }
+        var digits = new string(code.Where(char.IsDigit).ToArray());
+        return digits.Length >= 6 ? digits[^6..] : digits;
+    }
+
+    /// <summary>聚合器分钟线快照(盘中当日路径); 该股无数据返回 null</summary>
+    private List<object>? TryGetAggRows(string symbol)
+    {
+        var code = AggKey(symbol);
+        if (code == null) return null;
         lock (_aggLock)
         {
             if (!_agg.TryGetValue(code, out var st) || (st.Cur == null && st.Bars.Count == 0))
@@ -1899,35 +1929,37 @@ public class MarketDataService : IDisposable
                 return null;
             }
             var list = new List<object>(st.Bars.Count + 1);
+            // 零成交分钟必须照常输出(volume=0, 价格=上一根收盘)：
+            // 原来这里 `if (b.Volume > 0)` 过滤，把低流动性股票大量分钟吞掉——
+            // 002694 盘中只回 50/107 根、002327 缺 6 根、600519 每分钟都有成交所以完整。
+            // 上游历史分钟接口对零成交分钟是给 bar 的(12-02 的 240 根里 16 根量 0)，
+            // 盘中口径必须一致，否则 TSP 体检按 240 根判缺口、且这些根永远补不回来。
             foreach (var b in st.Bars)
-            {
-                if (b.Volume > 0)
-                {
-                    list.Add(new
-                    {
-                        symbol,
-                        datetime = b.Minute.ToString("yyyy-MM-dd HH:mm:ss"),
-                        open = b.Open,
-                        high = b.High,
-                        low = b.Low,
-                        close = b.Close,
-                        volume = b.Volume,
-                        amount = Math.Round(b.Amount, 2),
-                    });
-                }
-            }
-            if (st.Cur is { Volume: > 0 } cur)
             {
                 list.Add(new
                 {
                     symbol,
-                    datetime = cur.Minute.ToString("yyyy-MM-dd HH:mm:ss"),
-                    open = cur.Open,
-                    high = cur.High,
-                    low = cur.Low,
-                    close = cur.Close,
-                    volume = cur.Volume,
-                    amount = Math.Round(cur.Amount, 2),
+                    datetime = b.Minute.ToString("yyyy-MM-dd HH:mm:ss"),
+                    open = b.Open,
+                    high = b.High,
+                    low = b.Low,
+                    close = b.Close,
+                    volume = b.Volume,
+                    amount = Math.Round(b.Amount, 2),
+                });
+            }
+            if (st.Cur != null)
+            {
+                list.Add(new
+                {
+                    symbol,
+                    datetime = st.Cur.Minute.ToString("yyyy-MM-dd HH:mm:ss"),
+                    open = st.Cur.Open,
+                    high = st.Cur.High,
+                    low = st.Cur.Low,
+                    close = st.Cur.Close,
+                    volume = st.Cur.Volume,
+                    amount = Math.Round(st.Cur.Amount, 2),
                 });
             }
             return list;
