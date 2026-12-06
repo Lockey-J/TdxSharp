@@ -172,20 +172,21 @@ public static class F10Endpoints
         {
             try
             {
+                var code = TqlexClient.ToBareCode(symbol); // 支持 600519.SH 等形式，库内主键为裸代码
                 await using var scope = scopeFactory.CreateAsyncScope();
                 var db = scope.ServiceProvider.GetRequiredService<F10DbContext>();
                 var lim = Math.Clamp(limit ?? 40, 1, 500);
                 IQueryable<object> q = table switch
                 {
-                    "zyzb" => db.ZyZb.Where(x => x.Symbol == symbol)
+                    "zyzb" => db.ZyZb.Where(x => x.Symbol == code)
                                 .OrderByDescending(x => x.ReportDate).Take(lim),
-                    "zcfzb" => db.ZcFzb.Where(x => x.Symbol == symbol)
+                    "zcfzb" => db.ZcFzb.Where(x => x.Symbol == code)
                                 .OrderByDescending(x => x.ReportDate).Take(lim),
-                    "lyb" => db.Lyb.Where(x => x.Symbol == symbol)
+                    "lyb" => db.Lyb.Where(x => x.Symbol == code)
                               .OrderByDescending(x => x.ReportDate).Take(lim),
-                    "xjllb" => db.XjLlb.Where(x => x.Symbol == symbol)
+                    "xjllb" => db.XjLlb.Where(x => x.Symbol == code)
                                 .OrderByDescending(x => x.ReportDate).Take(lim),
-                    "gbjg" => db.GbJg.Where(x => x.Symbol == symbol)
+                    "gbjg" => db.GbJg.Where(x => x.Symbol == code)
                                .OrderByDescending(x => x.ReportDate).Take(lim),
                     _ => throw new ArgumentException("table 可选 zyzb/zcfzb/lyb/xjllb/gbjg"),
                 };
