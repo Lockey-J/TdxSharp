@@ -105,6 +105,8 @@ public class MarketDataService : IDisposable
         _initGates = Enumerable.Range(0, PoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         _rtGates = Enumerable.Range(0, RtPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         _rtInitGates = Enumerable.Range(0, RtPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+        _exGates = Enumerable.Range(0, ExPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+        _exInitGates = Enumerable.Range(0, ExPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         EnsureFloatSharesAsync(); // 后台 F10 流通股本补全 (24h 刷新)
         if (SweepUseRtPool)
         {
@@ -4267,126 +4269,283 @@ public class MarketDataService : IDisposable
         return new { file, exists = zhb.ContainsKey(file), size = zhb.GetValueOrDefault(file, Array.Empty<byte>()).Length };
     }
 
-    // ---------- 扩展行情（期货/港股/外盘，7727）----------
+    // ---------- 扩展行情连接池（tdxex，7727，期货/港股/外盘）----------
 
-    private ExConn? _ex;
-    private readonly SemaphoreSlim _exLock = new(1, 1);
-    private DateTime _exNextAttemptUtc = DateTime.MinValue;
+    // 扩展行情与标准行情协议不同（帧前缀 0x01 / 帧头 0xB1CB7400 + zlib），独立池物理隔离。
+    // 池上限 20 连接（2026-12-06 需求，可用 TDX_EX_POOL_SIZE 调低）：免费扩展行情主站
+    // 对连接风暴/频繁探测敏感，不需要主池 160 级别的并发。
+    private static readonly int ExPoolSize = Math.Clamp(
+        int.TryParse(Environment.GetEnvironmentVariable("TDX_EX_POOL_SIZE"), out var exn) && exn > 0 ? exn : 20,
+        1, 20);
+    private readonly ExConn?[] _exPool = new ExConn?[ExPoolSize];
+    private readonly SemaphoreSlim[] _exGates;
+    private readonly SemaphoreSlim[] _exInitGates;
+    private int _exRr;
+    // 池占用观测（/api/debug/ex）：当前占用 + 历史峰值，与主池口径一致（防连接数泄露）。
+    private int _exInUse, _exPeak;
+    // 探测并发限流：每路探测并发拨 16 台 × 3s 窗口，20 槽同时惰性建连时会形成
+    // 320 连接的风暴打爆免费主站 → 全局最多 4 路探测同时进行。
+    private readonly SemaphoreSlim _exProbeGate = new(4, 4);
+    // 已验证可用的 DATA 级节点（探测命中置前，最多缓存 4 台）：
+    // 后续槽拨号只探缓存列表（秒级完成），失败清缓存回退全量探测。
+    private volatile string[]? _exGoodHosts;
+    // 全量探测失败后的冷却（免费主站频繁探测会被 RST），期间快速失败。
+    private DateTime _exProbeCooldownUtc = DateTime.MinValue;
     private string? _exLastError;
 
-    /// <summary>扩展行情连接诊断（/api/debug/ex）。</summary>
+    private static ConnectionOptions ExDialOptions() => new()
+    {
+        Redial = true,
+        TimeoutMs = 10000,
+        DialTimeoutMs = 8000,
+        Setup = () => ExMessage.FrameSetup(),
+        Heartbeat = () => ExMessage.FrameCount(),
+    };
+
+    /// <summary>扩展行情池逐 slot 快照（诊断用，不触发拨号）。</summary>
     public object ExStatus()
     {
-        var e = Volatile.Read(ref _ex);
-        var wait = _exNextAttemptUtc - DateTime.UtcNow;
+        var slots = new List<object>();
+        for (int i = 0; i < _exPool.Length; i++)
+        {
+            var conn = _exPool[i];
+            slots.Add(new
+            {
+                slot = i,
+                connected = conn?.Connected ?? false,
+                alive = conn is not null && conn.Connection.IsAlive(),
+                key = conn?.Key,
+            });
+        }
+        var wait = _exProbeCooldownUtc - DateTime.UtcNow;
         return new
         {
-            connected = e?.Connected ?? false,
-            alive = e is not null && e.Connection.IsAlive(),
-            key = e?.Key,
-            dialing = _exLock.CurrentCount == 0,
-            cooldownSec = wait > TimeSpan.Zero ? Math.Ceiling(wait.TotalSeconds) : 0,
-            lastError = _exLastError,
+            pool_size = ExPoolSize,
+            in_use = Volatile.Read(ref _exInUse),
+            peak = Volatile.Read(ref _exPeak),
+            good_hosts = _exGoodHosts,
+            probing = _exProbeGate.CurrentCount == 0,
+            cooldown_sec = wait > TimeSpan.Zero ? Math.Ceiling(wait.TotalSeconds) : 0,
+            last_error = _exLastError,
+            slots,
         };
     }
 
     /// <summary>
-    /// 取扩展行情连接；不健康则重建。
-    /// 原实现是 Lazy 单例：首次拨号成功后永不重建，一旦断线就永久 502「连接已断开」
-    /// （2026-12-03 实测 7727 全部可达但接口持续失败）。改为按需探测 + 主动重建：
-    /// - Connected 为 false 或 socket 已死（IsAlive 非阻塞 Poll）→ 重建
-    /// - 重建单飞，30s 真实取消（不用 WaitAsync 抛异常，避免底层继续拨号成孤儿）
-    /// - 失败进入 10s 冷却，期间快速失败而不是每个请求都拨 30s
+    /// 取扩展行情池 slot 连接；不健康则重建（双检 + per-slot 拨号锁，与主池一致）。
     /// </summary>
-    private async Task<ExConn> GetExAsync(CancellationToken ct)
+    private async Task<ExConn> GetExConnAsync(int index, CancellationToken ct)
     {
-        var cur = Volatile.Read(ref _ex);
-        if (cur is not null && cur.Connected && cur.Connection.IsAlive())
+        var conn = _exPool[index];
+        if (conn != null && conn.Connected && conn.Connection.IsAlive())
         {
-            return cur;
+            return conn;
         }
-
-        var wait = _exNextAttemptUtc - DateTime.UtcNow;
-        if (wait > TimeSpan.Zero)
-        {
-            throw new IOException(
-                $"扩展行情连接不可用(重建冷却中 {Math.Ceiling(wait.TotalSeconds)}s): {_exLastError}");
-        }
-
-        await _exLock.WaitAsync(ct);
+        var initGate = _exInitGates[index];
+        await initGate.WaitAsync(ct);
         try
         {
-            cur = _ex;
-            if (cur is not null && cur.Connected && cur.Connection.IsAlive())
+            conn = _exPool[index];
+            if (conn != null && conn.Connected && conn.Connection.IsAlive())
             {
-                return cur;
+                return conn;
             }
-            // 主动 Dispose 旧连接：取消其 lifetime，终止后台重连，避免与新连接互相覆盖
-            if (cur is not null)
+            // Socket 级死连接（闲置被服务器踢，Connected 仍为 true）→ 记坏节点并毒化重建
+            if (conn != null)
             {
-                try { cur.Dispose(); } catch { /* 忽略释放异常 */ }
-                _ex = null;
+                if (conn.Key != null) _exBadExHosts[conn.Key] = DateTime.UtcNow;
+                _logger.LogWarning("扩展行情连接[{Index}]活性检查失败，强制重建: {Key}", index, conn.Key);
+                try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+                conn = null;
+                _exPool[index] = null;
             }
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(45));
-            try
-            {
-                // 探测式建连：7727 部分节点 TCP 可连但业务帧不回（哑节点），
-                // 盲连会永久停在"连接已断开/请求超时"。逐台探测 3s/台。
-                var fresh = await ExConn.DialProbeAsync(Hosts.Ex, new ConnectionOptions
-                {
-                    Redial = true,
-                    TimeoutMs = 10000,
-                    DialTimeoutMs = 8000,
-                }, probeTimeoutMs: 3000, cts.Token);
-                _ex = fresh;
-                _exLastError = null;
-                _logger.LogInformation("扩展行情连接已建立: {Key}", fresh.Key);
-                return fresh;
-            }
-            catch (Exception e)
-            {
-                _exLastError = e.Message;
-                // 60s 冷却：免费扩展行情主站对频繁探测敏感（短时间大量连接会被 RST），
-                // 且当前无 DATA 级主站时每次探测注定失败，没必要每请求打一轮。
-                _exNextAttemptUtc = DateTime.UtcNow.AddSeconds(60);
-                _logger.LogWarning("扩展行情连接重建失败(60s 后重试): {Msg}", e.Message);
-                throw new IOException($"扩展行情连接不可用: {e.Message}", e);
-            }
+            conn = await ProbeExConnAsync(ct);
+            conn.Disconnected += key => _logger.LogWarning("扩展行情连接[{Index}]断开: {Key}", index, key);
+            conn.Reconnected += key => _logger.LogInformation("扩展行情连接[{Index}]已重连: {Key}", index, key);
+            _exPool[index] = conn;
+            return conn;
         }
         finally
         {
-            _exLock.Release();
+            initGate.Release();
         }
     }
 
-    public async Task<object> GetExMarketsAsync(CancellationToken ct)
+    /// <summary>
+    /// 探测式建连（单飞限流）。缓存命中节点优先（拨号秒级），失败清缓存回退全量探测；
+    /// 全量探测失败进 60s 冷却防打爆免费主站。探测验证用 markets 帧（目录级节点
+    /// 只应答 setup/count，markets/quote 一律 RST，区分度最佳）。
+    /// </summary>
+    private async Task<ExConn> ProbeExConnAsync(CancellationToken ct)
     {
-        var ex = await GetExAsync(ct);
-        var markets = await ex.GetMarketsAsync(ct);
-        return new { count = markets.Count, markets = markets.Select(m => new { m.Market, m.Category, m.Name, m.ShortName }) };
+        await _exProbeGate.WaitAsync(ct);
+        try
+        {
+            var cached = _exGoodHosts;
+            if (cached is { Length: > 0 })
+            {
+                try
+                {
+                    return await DialExProbeAsync(cached, ct, cooldownOnFail: false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // 缓存节点失效（饱和/被踢）：清缓存，本轮直接走全量探测兜底
+                    _exGoodHosts = null;
+                }
+            }
+            return await DialExProbeAsync(Hosts.Ex, ct, cooldownOnFail: true);
+        }
+        finally
+        {
+            _exProbeGate.Release();
+        }
     }
 
-    public async Task<object> GetExInstrumentsAsync(byte market, uint start, ushort count, CancellationToken ct)
+    private async Task<ExConn> DialExProbeAsync(string[] hosts, CancellationToken ct, bool cooldownOnFail)
     {
-        var ex = await GetExAsync(ct);
-        var list = await ex.GetInstrumentsAsync(start, count, ct);
-        var filtered = market == 0 ? list : list.Where(i => i.Market == market).ToList();
-        return new { count = filtered.Count, instruments = filtered.Select(i => new { i.Category, i.Market, i.Code, i.Name, i.Desc }) };
+        if (cooldownOnFail)
+        {
+            var wait = _exProbeCooldownUtc - DateTime.UtcNow;
+            if (wait > TimeSpan.Zero)
+            {
+                throw new IOException(
+                    $"扩展行情无可用节点(探测冷却中 {Math.Ceiling(wait.TotalSeconds)}s): {_exLastError}");
+            }
+        }
+        // 可取消超时 + 迟到连接回收（主池 2026-12-02 连接数泄露教训：外层超时抛弃
+        // Task 后底层拨号仍在跑，建成的连接无人引用 → 孤儿 socket 永不释放）。
+        using var dialCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        dialCts.CancelAfter(TimeSpan.FromSeconds(45));
+        var dialTask = ExConn.DialProbeAsync(hosts, ExDialOptions(), probeTimeoutMs: 3000, dialCts.Token);
+        try
+        {
+            var conn = await dialTask;
+            if (conn.Key != null)
+            {
+                // 命中节点置前缓存（去重，最多 4 台）供后续槽快速拨号
+                _exGoodHosts = new[] { conn.Key }
+                    .Concat((_exGoodHosts ?? Array.Empty<string>()).Where(h => h != conn.Key))
+                    .Take(4).ToArray();
+                _exProbeCooldownUtc = DateTime.MinValue;
+                _exLastError = null;
+            }
+            return conn;
+        }
+        catch (Exception e)
+        {
+            // 兜底: 取消信号到达前已建成/正在建成的连接必须销毁, 否则孤儿连接泄露
+            _ = dialTask.ContinueWith(t =>
+            {
+                if (t.IsCompletedSuccessfully)
+                {
+                    try { t.Result.Dispose(); } catch { /* 忽略回收异常 */ }
+                }
+            }, TaskContinuationOptions.ExecuteSynchronously);
+            if (cooldownOnFail)
+            {
+                _exLastError = e.Message;
+                _exProbeCooldownUtc = DateTime.UtcNow.AddSeconds(60);
+                _logger.LogWarning("扩展行情探测失败(60s 后重试): {Msg}", e.Message);
+            }
+            throw;
+        }
     }
 
-    public async Task<object> GetExQuoteAsync(byte market, string code, CancellationToken ct) =>
-        await (await GetExAsync(ct)).GetQuoteAsync(market, code, ct);
+    /// <summary>扩展行情节点冷却表（半开连接特征: TCP 可建但服务无响应）。</summary>
+    private readonly ConcurrentDictionary<string, DateTime> _exBadExHosts = new();
 
-    public async Task<object> GetExBarsAsync(byte category, byte market, string code,
+    /// <summary>
+    /// 毒化扩展行情池 slot：只摘除"仍是该槽当前连接"的那一个（与主池 PoisonConnection
+    /// 同口径），防止把重建后的新连接从槽里摘掉变成孤儿。
+    /// </summary>
+    private void PoisonExConnection(int slot, ExConn conn, Exception e)
+    {
+        if (conn.Key != null) _exBadExHosts[conn.Key] = DateTime.UtcNow;
+        var cur = Interlocked.CompareExchange(ref _exPool[slot], null, conn);
+        if (!ReferenceEquals(cur, conn))
+        {
+            // 槽已换新连接: 只让旧连接失效, 不动槽位
+            try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+            return;
+        }
+        _logger.LogWarning("扩展行情连接[{Slot}]{Reason}，强制重建: {Key}", slot,
+            e is TimeoutException ? "请求超时(疑似半开连接)"
+            : e is IOException ? "连接被对端断开(节点踢连接)" : "协议失步", conn.Key);
+        try { conn.Dispose(); } catch { /* 忽略释放异常 */ }
+    }
+
+    /// <summary>
+    /// 轮询取扩展行情池连接执行请求；失败毒化重建后重试。
+    /// 闸门等待上限 = 2 倍请求超时（主池教训：持有者异常退出没释放时，
+    /// 无上限 WaitAsync 会永久阻塞整个 slot）。
+    /// </summary>
+    private async Task<T> SendExAsync<T>(Func<ExConn, Task<T>> action, CancellationToken ct,
+        int timeoutSec = 15, int retries = 2)
+    {
+        int slot = Interlocked.Increment(ref _exRr) % ExPoolSize;
+        for (int attempt = 0; ; attempt++)
+        {
+            var conn = await GetExConnAsync(slot, ct);
+            if (!await _exGates[slot].WaitAsync(TimeSpan.FromSeconds(Math.Max(5, timeoutSec * 2)), ct))
+            {
+                throw new TimeoutException($"扩展行情池 slot {slot} 闸门等待超时(池阻塞)");
+            }
+            var v = Interlocked.Increment(ref _exInUse);
+            UpdatePeak(ref _exPeak, v);
+            try
+            {
+                return await action(conn).WaitAsync(TimeSpan.FromSeconds(timeoutSec), ct);
+            }
+            catch (Exception e) when (attempt < retries && !ct.IsCancellationRequested)
+            {
+                _logger.LogError(e, "扩展行情请求失败（第 {Attempt} 次），slot {Slot}，等待重连后重试",
+                    attempt + 1, slot);
+                if (e is InvalidDataException or TimeoutException or IOException)
+                {
+                    PoisonExConnection(slot, conn, e);
+                }
+                await Task.Delay(1000, ct);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _exInUse);
+                _exGates[slot].Release();
+            }
+        }
+    }
+
+    public Task<object> GetExMarketsAsync(CancellationToken ct) =>
+        SendExAsync<object>(async ex =>
+        {
+            var markets = await ex.GetMarketsAsync(ct);
+            return new { count = markets.Count, markets = markets.Select(m => new { m.Market, m.Category, m.Name, m.ShortName }) };
+        }, ct);
+
+    public Task<object> GetExInstrumentsAsync(byte market, uint start, ushort count, CancellationToken ct) =>
+        SendExAsync<object>(async ex =>
+        {
+            var list = await ex.GetInstrumentsAsync(start, count, ct);
+            var filtered = market == 0 ? list : list.Where(i => i.Market == market).ToList();
+            return new { count = filtered.Count, instruments = filtered.Select(i => new { i.Category, i.Market, i.Code, i.Name, i.Desc }) };
+        }, ct);
+
+    public Task<object> GetExQuoteAsync(byte market, string code, CancellationToken ct) =>
+        SendExAsync<object>(async ex => await ex.GetQuoteAsync(market, code, ct), ct);
+
+    public Task<object> GetExBarsAsync(byte category, byte market, string code,
         ushort start, ushort count, CancellationToken ct) =>
-        await (await GetExAsync(ct)).GetBarsAsync(category, market, code, start, count, ct);
+        SendExAsync<object>(async ex => await ex.GetBarsAsync(category, market, code, start, count, ct), ct);
 
-    public async Task<object> GetExMinuteAsync(byte market, string code, CancellationToken ct) =>
-        await (await GetExAsync(ct)).GetMinuteAsync(market, code, ct);
+    public Task<object> GetExMinuteAsync(byte market, string code, CancellationToken ct) =>
+        SendExAsync<object>(async ex => await ex.GetMinuteAsync(market, code, ct), ct);
 
-    public async Task<object> GetExTradeAsync(byte market, string code, CancellationToken ct) =>
-        await (await GetExAsync(ct)).GetTradeAsync(market, code, 0, 1800, ct);
+    public Task<object> GetExTradeAsync(byte market, string code, CancellationToken ct) =>
+        SendExAsync<object>(async ex => await ex.GetTradeAsync(market, code, 0, 1800, ct), ct);
 
     /// <summary>
     /// 标的形态校验: 代码段必须是 6 位数字(可带 .SH/.SZ/.BJ 后缀)。
@@ -4446,5 +4605,19 @@ public class MarketDataService : IDisposable
         {
             g.Dispose();
         }
+        // 扩展行情池: 连接 + 闸门全部释放, 防停机后 socket 残留
+        foreach (var conn in _exPool)
+        {
+            try { conn?.Dispose(); } catch { /* 忽略释放异常 */ }
+        }
+        foreach (var g in _exGates)
+        {
+            g.Dispose();
+        }
+        foreach (var g in _exInitGates)
+        {
+            g.Dispose();
+        }
+        _exProbeGate.Dispose();
     }
 }

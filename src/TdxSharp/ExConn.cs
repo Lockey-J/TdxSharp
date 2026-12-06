@@ -116,7 +116,7 @@ public class ExConn : IDisposable
         if (chosen is null)
         {
             throw new AggregateException(
-                "扩展行情无可用节点：9 台均为目录级主站（仅应答 setup/count，不供行情数据）");
+                $"扩展行情无可用节点：{addrs.Length} 台均为目录级主站（仅应答 setup/count，不供行情数据）");
         }
         // 释放探测成功的其余节点，选中节点恢复正常超时 + 断线重连全部候选
         foreach (var r in results)
