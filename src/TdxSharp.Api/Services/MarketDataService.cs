@@ -1091,6 +1091,7 @@ public class MarketDataService : IDisposable
             }
             var symbols = await GetInstrumentsAsync("stock", ct);
             var codes = symbols.Select(x => RowStr(x, "symbol")).ToList();
+            codes.AddRange(IndexSweepCodes());
             var list = new List<object>();
             const int batch = 80;
             const int parallelBatches = 50;
@@ -1158,6 +1159,33 @@ public class MarketDataService : IDisposable
 
     private int _bgRealtimePullRunning = 0;
 
+    /// <summary>
+    /// 指数扫描池 (2026-12-08): realtime_all 的行全部来自本服务快照缓存, 而缓存
+    /// 只被股票池扫描填充 —— 指数行只有在被显式请求后才进缓存, TSP 全市场轮询
+    /// 永远拿不到指数, 指数卡片退到日K兜底(深证成指官方 3 位小数, 日K/快照两
+    /// 链路恒差 0.03, 卡片 10768.207 与通达信行情页 10768.18 不一致)。
+    /// 把指数并入扫描轮/后台修复轮/冷启动的标的池: 指数维表内存缓存就绪时
+    /// (启动时由磁盘缓存填充)返回全部指数代码; 未就绪返回空(不触发网络拉取)。
+    /// </summary>
+    private List<string> IndexSweepCodes()
+    {
+        var idx = _instrumentsIndexCache;
+        if (idx == null || idx.Count == 0)
+        {
+            return new List<string>();
+        }
+        var codes = new List<string>(idx.Count);
+        foreach (var row in idx)
+        {
+            var sym = RowStr(row, "symbol");
+            if (!string.IsNullOrWhiteSpace(sym))
+            {
+                codes.Add(sym);
+            }
+        }
+        return codes;
+    }
+
     /// <summary>后台全市场拉取 (fire-and-forget): 完成后刷新 _realtimeAllCache,
     /// 使下一次调用的合并数据获得新鲜池外标的。失败静默 (下次再触发)。</summary>
     private void TryStartBackgroundRealtimePull()
@@ -1189,6 +1217,7 @@ public class MarketDataService : IDisposable
             {
                 var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
                 var codes = symbols.Select(x => RowStr(x, "symbol")).ToList();
+                codes.AddRange(IndexSweepCodes());
                 var list = new List<object>();
                 const int batch = 80;
                 var batchGate = new SemaphoreSlim(50, 50);
@@ -1847,6 +1876,7 @@ public class MarketDataService : IDisposable
                     var t0 = DateTime.Now;
                     var symbols = await GetInstrumentsAsync("stock", CancellationToken.None);
                     var codes = symbols.Select(x => RowStr(x, "symbol")).ToList();
+                    codes.AddRange(IndexSweepCodes());
                     var chunks = new List<string[]>();
                     for (int i = 0; i < codes.Count; i += SweepBatch)
                     {
