@@ -108,6 +108,7 @@ public class MarketDataService : IDisposable
         _exGates = Enumerable.Range(0, ExPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         _exInitGates = Enumerable.Range(0, ExPoolSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         EnsureFloatSharesAsync(); // 后台 F10 流通股本补全 (24h 刷新)
+        EnsureIndexEtfNamesAsync(); // 后台指数/ETF 维表预热 → 名称索引补全
         if (SweepUseRtPool)
         {
             _rtWarm = WarmRtPoolAsync(); // 扫描走 rt 池 → 先慢速拨号，避免首轮 22s 长尾
@@ -165,7 +166,13 @@ public class MarketDataService : IDisposable
             return conn;
         }
         var initGate = initGates[index];
-        await initGate.WaitAsync(ct);
+        // 健康持有者(拨号 30s 取消 + 8s 超时)最多占用 ~40s, 60s 必然异常。
+        // 无界等待曾让后台维表拉取占死 slot 初始化闸门 → instruments gate 连锁
+        // 占死 → TSP 指数/ETF 同步永久挂起(2026-12-08 实测)。
+        if (!await initGate.WaitAsync(TimeSpan.FromSeconds(60), ct))
+        {
+            throw new TimeoutException($"连接[{index}]初始化闸门等待超时(拨号阻塞)");
+        }
         try
         {
             conn = pool[index];
@@ -454,6 +461,10 @@ public class MarketDataService : IDisposable
     // 20 秒(2026-11-25 realtime_all 实测)。维表日频变化, 缓存 60 分钟足够。
     private List<object>? _instrumentsStockCache;
     private DateTime _instrumentsStockCacheTime;
+    private List<object>? _instrumentsIndexCache;
+    private DateTime _instrumentsIndexCacheTime;
+    private List<object>? _instrumentsEtfCache;
+    private DateTime _instrumentsEtfCacheTime;
     private readonly SemaphoreSlim _instrumentsGate = new(1, 1);
 
     // 股本/上市日期 enrich 结果(symbol → 信息), 由 EnrichLoop 低频逐股拉 FinanceInfo。
@@ -651,7 +662,40 @@ public class MarketDataService : IDisposable
         {
             return _instrumentsStockCache;
         }
+        if (assetType == "index" && _instrumentsIndexCache != null &&
+            DateTime.UtcNow - _instrumentsIndexCacheTime < TimeSpan.FromHours(24))
+        {
+            return _instrumentsIndexCache;
+        }
+        if (assetType == "etf" && _instrumentsEtfCache != null &&
+            DateTime.UtcNow - _instrumentsEtfCacheTime < TimeSpan.FromHours(24))
+        {
+            return _instrumentsEtfCache;
+        }
+        // index/etf: 内存缓存失效先读磁盘缓存(秒回, 网络拉取存在无界等待风险);
+        // 只有磁盘缓存也缺失才走网络拉取
+        if (assetType is "index" or "etf")
+        {
+            var diskRows = TryReadInstrumentsDiskCache(assetType);
+            if (diskRows is { Count: > 0 })
+            {
+                if (assetType == "index")
+                {
+                    _instrumentsIndexCache = diskRows;
+                    _instrumentsIndexCacheTime = DateTime.UtcNow;
+                }
+                else
+                {
+                    _instrumentsEtfCache = diskRows;
+                    _instrumentsEtfCacheTime = DateTime.UtcNow;
+                }
+                InvalidateNameIndex();
+                return diskRows;
+            }
+        }
         bool acquired = _instrumentsGate.Wait(0);
+        _logger.LogInformation("维表拉取 {Type}: gate={Acq}, acquired={Acquired}",
+            assetType, acquired ? "直接获取" : "排队等待", acquired);
         try
         {
             if (!acquired)
@@ -661,6 +705,16 @@ public class MarketDataService : IDisposable
                     DateTime.UtcNow - _instrumentsStockCacheTime < TimeSpan.FromHours(24))
                 {
                     return _instrumentsStockCache;
+                }
+                if (assetType == "index" && _instrumentsIndexCache != null &&
+                    DateTime.UtcNow - _instrumentsIndexCacheTime < TimeSpan.FromHours(24))
+                {
+                    return _instrumentsIndexCache;
+                }
+                if (assetType == "etf" && _instrumentsEtfCache != null &&
+                    DateTime.UtcNow - _instrumentsEtfCacheTime < TimeSpan.FromHours(24))
+                {
+                    return _instrumentsEtfCache;
                 }
             }
             var exchanges = assetType switch
@@ -677,7 +731,9 @@ public class MarketDataService : IDisposable
         {
             // 全市场代码表分页多，放宽总超时到 180 秒
             // 全市场代码表分页多，放宽到 180 秒
+            _logger.LogInformation("维表拉取 {Type}: {Ex} 代码表开始", assetType, ex);
             var resp = await SendAsync(c => c.GetCodeAllAsync(ex, ct), ct, timeoutSec: 180);
+            _logger.LogInformation("维表拉取 {Type}: {Ex} 代码表完成 {Count} 条", assetType, ex, resp.Count);
             var suffix = ex == Exchange.SH ? "SH" : ex == Exchange.SZ ? "SZ" : "BJ";
             foreach (var code in resp.List)
             {
@@ -734,6 +790,22 @@ public class MarketDataService : IDisposable
                 result.Count(x => Ex(x) == "BJ"));
             WriteInstrumentsDiskCache(result);
         }
+        else if (assetType == "index")
+        {
+            _instrumentsIndexCache = result;
+            _instrumentsIndexCacheTime = DateTime.UtcNow;
+            _logger.LogInformation("指数维表刷新: 共 {Total}", result.Count);
+            WriteInstrumentsDiskCache(result, "index");
+            InvalidateNameIndex();
+        }
+        else if (assetType == "etf")
+        {
+            _instrumentsEtfCache = result;
+            _instrumentsEtfCacheTime = DateTime.UtcNow;
+            _logger.LogInformation("ETF 维表刷新: 共 {Total}", result.Count);
+            WriteInstrumentsDiskCache(result, "etf");
+            InvalidateNameIndex();
+        }
         return result;
     }
     finally
@@ -747,37 +819,84 @@ public class MarketDataService : IDisposable
 
     private List<object>? _bjCache;
 
-    // 股票维表磁盘缓存: tickflow 兼容路由用 (SDK 30s 超时扛不住冷启动 180s 全页拉取,
+    // 维表磁盘缓存: tickflow 兼容路由用 (SDK 30s 超时扛不住冷启动 180s 全页拉取,
     // 落盘后 TSP 同步始终秒回; 每次内存缓存成功重建时刷新)
-    private static readonly string _instrumentsDiskPath = Path.Combine(
-        AppContext.BaseDirectory, "cache", "instruments_stock.json");
+    // 2026-12-08 推广到 index/etf: 指数/ETF 代码表的网络拉取在启动窗口后存在
+    // 无界等待(实测占死 instruments gate, TSP 指数同步因此拿不到数据),
+    // 与 stock 同样落盘 + 秒回, 网络拉取只在磁盘缓存缺失时发生。
+    private static string InstrumentsDiskPath(string assetType) => Path.Combine(
+        AppContext.BaseDirectory, "cache", $"instruments_{assetType}.json");
 
-    /// <summary>磁盘股票维表缓存 JSON(无则 null)。供 tickflow 兼容路由快速返回。</summary>
-    public string? TryGetInstrumentsDiskCacheJson()
+    /// <summary>维表磁盘缓存 JSON(无则 null)。供 tickflow 兼容路由快速返回。</summary>
+    public string? TryGetInstrumentsDiskCacheJson(string assetType = "stock")
     {
         try
         {
-            return File.Exists(_instrumentsDiskPath)
-                ? File.ReadAllText(_instrumentsDiskPath) : null;
+            var path = InstrumentsDiskPath(assetType);
+            return File.Exists(path) ? File.ReadAllText(path) : null;
         }
         catch (Exception e)
         {
-            _logger.LogWarning("股票维表磁盘缓存读取失败(忽略): {Msg}", e.Message);
+            _logger.LogWarning("维表磁盘缓存读取失败(忽略): {Type} {Msg}", assetType, e.Message);
             return null;
         }
     }
 
-    private void WriteInstrumentsDiskCache(List<object> rows)
+    /// <summary>读盘并反序列化维表(损坏/缺失返回 null)。
+    /// 注意: 必须转回 Dictionary&lt;string, object?&gt; 行结构 —— 直接 Deserialize&lt;List&lt;object&gt;&gt;
+    /// 得到的是 JsonElement, SymOf/NameOf 等 `is Dictionary` 模式匹配全部失效。</summary>
+    private List<object>? TryReadInstrumentsDiskCache(string assetType)
     {
+        var json = TryGetInstrumentsDiskCacheJson(assetType);
+        if (json == null) return null;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_instrumentsDiskPath)!);
-            var json = JsonSerializer.Serialize(rows);
-            File.WriteAllText(_instrumentsDiskPath, json);
+            var arr = JsonSerializer.Deserialize<List<JsonElement>>(json);
+            if (arr == null) return null;
+            var rows = new List<object>(arr.Count);
+            foreach (var e in arr)
+            {
+                if (e.ValueKind != JsonValueKind.Object) continue;
+                rows.Add(JsonElementToRow(e));
+            }
+            return rows.Count > 0 ? rows : null;
         }
         catch (Exception e)
         {
-            _logger.LogWarning("股票维表磁盘缓存写入失败(忽略): {Msg}", e.Message);
+            _logger.LogWarning("维表磁盘缓存反序列化失败(忽略): {Type} {Msg}", assetType, e.Message);
+            return null;
+        }
+    }
+
+    private static Dictionary<string, object?> JsonElementToRow(JsonElement e)
+    {
+        var d = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var p in e.EnumerateObject())
+        {
+            d[p.Name] = p.Value.ValueKind switch
+            {
+                JsonValueKind.String => p.Value.GetString(),
+                JsonValueKind.Number => p.Value.GetDouble(),
+                JsonValueKind.True or JsonValueKind.False => (object?)p.Value.GetBoolean(),
+                JsonValueKind.Object => JsonElementToRow(p.Value),      // ext 嵌套对象
+                JsonValueKind.Array => JsonSerializer.Deserialize<List<object?>>(p.Value.GetRawText()),
+                _ => null,
+            };
+        }
+        return d;
+    }
+
+    private void WriteInstrumentsDiskCache(List<object> rows, string assetType = "stock")
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(InstrumentsDiskPath(assetType))!);
+            var json = JsonSerializer.Serialize(rows);
+            File.WriteAllText(InstrumentsDiskPath(assetType), json);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning("维表磁盘缓存写入失败(忽略): {Type} {Msg}", assetType, e.Message);
         }
     }
 
@@ -1179,10 +1298,61 @@ public class MarketDataService : IDisposable
     private int _floatSharesBootstrapped = 0;
     private DateTime _floatSharesLastRefresh = DateTime.MinValue;
 
+    private int _idxNamesBootstrapped;
+
+    /// <summary>
+    /// 后台预热指数/ETF 维表: BuildNameIndex 只有拿到对应维表才能解析出
+    /// 000001.SH(上证指数)/399001.SZ(深证成指)/510300.SH(沪深300ETF) 的名称。
+    /// 只读磁盘缓存, 绝不在后台发起网络拉取 —— 后台拉取(ct=None)曾发生无界
+    /// 静默挂起并占死 instruments gate(2026-12-08 实测, TSP 指数同步因此拿不到
+    /// 数据); 磁盘缓存由 HTTP 驱动的首次请求(index/etf 接口)拉取落盘。
+    /// 完成后使名称索引失效, 下次 LookupName 重建时即包含指数/ETF 名称。
+    /// </summary>
+    private void EnsureIndexEtfNamesAsync()
+    {
+        if (Interlocked.CompareExchange(ref _idxNamesBootstrapped, 1, 0) != 0)
+        {
+            return;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                // 等股票维表就绪(内存缓存由启动预热/磁盘缓存填充)
+                for (var i = 0; i < 120 && _instrumentsStockCache == null; i++)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None);
+                }
+                var idx = TryReadInstrumentsDiskCache("index");
+                if (idx is { Count: > 0 })
+                {
+                    _instrumentsIndexCache = idx;
+                    _instrumentsIndexCacheTime = DateTime.UtcNow;
+                }
+                var etf = TryReadInstrumentsDiskCache("etf");
+                if (etf is { Count: > 0 })
+                {
+                    _instrumentsEtfCache = etf;
+                    _instrumentsEtfCacheTime = DateTime.UtcNow;
+                }
+                InvalidateNameIndex();
+                _logger.LogInformation("指数/ETF 名称索引预热完成: index={I}, etf={E}",
+                    _instrumentsIndexCache?.Count ?? 0, _instrumentsEtfCache?.Count ?? 0);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("指数/ETF 名称索引预热失败(忽略): {Msg}", e.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _idxNamesBootstrapped, 0);
+            }
+        });
+    }
+
     /// <summary>后台 F10 流通股本补全: 每 24 小时刷新一次 (股本随送转变动低频)。</summary>
     private void EnsureFloatSharesAsync()
-    {
-        if (Interlocked.CompareExchange(ref _floatSharesBootstrapped, 1, 0) != 0)
+    {        if (Interlocked.CompareExchange(ref _floatSharesBootstrapped, 1, 0) != 0)
         {
             return; // 已有补全在跑
         }
@@ -1262,23 +1432,41 @@ public class MarketDataService : IDisposable
     private DateTime _nameIndexTime = DateTime.MinValue;
     private readonly object _nameIndexLock = new();
 
+    /// <summary>使名称索引立即失效(时间戳一并清零): 指数/ETF 维表装载后,
+    /// 已重建的名称索引靠 6 分钟 staleness 判定不会自动重build, 必须强制。</summary>
+    private void InvalidateNameIndex()
+    {
+        lock (_nameIndexLock)
+        {
+            _nameIndex = null;
+            _nameIndexTime = DateTime.MinValue;
+        }
+    }
+
     private Dictionary<string, string>? BuildNameIndex()
     {
-        var src = _instrumentsStockCache;
-        if (src == null) return null;
-        var idx = new Dictionary<string, string>(src.Count, StringComparer.Ordinal);
-        var byCode = new Dictionary<string, string>(src.Count, StringComparer.Ordinal);
-        foreach (var x in src)
+        // 名称索引覆盖股票 + 指数 + ETF 三个维表: 指数/ETF 规范代码(000001.SH/399001.SZ/
+        // 510300.SH)只在各自维表里, 只用股票维表会导致指数/ETF 查不到名称。
+        // 规范键(symbol)跨类型不冲突(同交易所同代码即同一标的, 号段过滤互斥)。
+        var srcs = new[] { _instrumentsStockCache, _instrumentsIndexCache, _instrumentsEtfCache }
+            .Where(x => x != null).Cast<List<object>>().ToList();
+        if (srcs.Count == 0) return null;
+        var idx = new Dictionary<string, string>(srcs.Sum(x => x.Count), StringComparer.Ordinal);
+        var byCode = new Dictionary<string, string>(srcs.Sum(x => x.Count), StringComparer.Ordinal);
+        foreach (var src in srcs)
         {
-            var sym = SymOf(x);
-            var nm = NameOf(x);
-            if (!string.IsNullOrEmpty(sym) && !string.IsNullOrEmpty(nm))
+            foreach (var x in src)
             {
-                idx[sym] = nm;
-                var digits = new string(sym.Where(char.IsDigit).ToArray());
-                if (digits.Length >= 6)
+                var sym = SymOf(x);
+                var nm = NameOf(x);
+                if (!string.IsNullOrEmpty(sym) && !string.IsNullOrEmpty(nm))
                 {
-                    byCode.TryAdd(digits[^6..], nm);
+                    idx[sym] = nm;
+                    var digits = new string(sym.Where(char.IsDigit).ToArray());
+                    if (digits.Length >= 6)
+                    {
+                        byCode.TryAdd(digits[^6..], nm);
+                    }
                 }
             }
         }
@@ -1310,6 +1498,9 @@ public class MarketDataService : IDisposable
         }
         if (idx == null) return null;
         if (idx.TryGetValue(symbol, out var nm)) return nm;
+        // 规范后缀形态(600519.SH)禁止裸码兜底: 裸码字典跨市场无序,
+        // 000001.SH(上证指数)会错配到 000001.SZ(平安银行) — 宁可 null 不给错名。
+        if (IsCanonicalSymbol(symbol)) return null;
         // 裸码 / 带前缀形态：退化成 6 位代码查找
         var d = new string(symbol.Where(char.IsDigit).ToArray());
         var byCode = _nameIndexByCode;

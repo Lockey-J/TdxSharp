@@ -483,9 +483,11 @@ app.MapGet("/v1/exchanges/{exchange}/instruments",
             _ => "stock", // bond/fund 等暂由 stock 号段近似; TSP 仅用 stock
         };
         // 磁盘缓存优先: 全页拉取最长 180s, SDK 端 30s 超时 × 3 重试也扛不住,
-        // 缓存由内存维表每次成功重建时落盘, 冷启动后首个扫描轮即就绪
+        // 缓存由内存维表每次成功重建时落盘, 冷启动后首个扫描轮即就绪。
+        // 2026-12-08 推广到 index/etf: 指数/ETF 网络拉取存在无界等待,
+        // TSP 指数同步(type=index)此前每次都走网络 → 永久挂起拿不到数据。
         JsonNode? allNode = null;
-        var diskJson = assetType == "stock" ? svc.TryGetInstrumentsDiskCacheJson() : null;
+        var diskJson = svc.TryGetInstrumentsDiskCacheJson(assetType);
         if (diskJson != null)
         {
             try
