@@ -27,3 +27,7 @@ tmp_probe/
 # 测试结果
 TestResults/
 publish_linux/
+
+# 本地工作文档(不入库)
+MEMORY.md
+PLAN.md
