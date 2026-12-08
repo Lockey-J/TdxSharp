@@ -194,14 +194,28 @@ public class StConn : IDisposable
         return int.TryParse(v, out var ms) && ms >= 0 ? ms : 30;
     }
 
-    /// <summary>获取日线（全量分页，page 默认 800 根/页，自最新往回拉取 total 根）</summary>
+    /// <summary>
+    /// 日K分页大小（按品种自适应）: 股票等 2 位小数报价品种, 线上每根差值是
+    /// 10 厘的整数倍, 差值累加链任意长度零漂移, 保持 800/页；指数/ETF/可转债
+    /// 等高精度报价品种, 服务器每根差值带 ±1~3 厘固有噪声, 累加链跨页累积
+    /// 漂移（实测 399001 每页 800 根漂移 +0.031 元, 与官方收盘 10768.176 对不上）,
+    /// 单页压到 ≤62 根把漂移限到 +0.008 元内（2 位小数显示不翻值）。
+    /// </summary>
+    public static int KlineDayPageSize(string code)
+    {
+        // IsStock 是纯字符串匹配（sz000001 / 000001.SZ 等），无解析异常路径
+        return Market.IsStock(code) ? 800 : 62;
+    }
+
+    /// <summary>获取日线（全量分页，自最新往回拉取 total 根；页大小按品种自适应，
+    /// 见 <see cref="KlineDayPageSize"/>）</summary>
     /// <param name="pageDelayMs">页间间隔(ms)，-1 用 <see cref="KlinePageDelayMs"/>。
     /// 该间隔源于早期"每次分页都新拨连接"被服务器判为异常会话而踢线；连接复用后实测
     /// 32 并发预建长连接下 0ms 亦零失败，批量同步场景可显著调低。</param>
     public async Task<KlineResp> GetKlineDayAllAsync(string code, int total = 10000,
         CancellationToken ct = default, int pageDelayMs = -1)
     {
-        const int page = 800;
+        int page = KlineDayPageSize(code);
         if (pageDelayMs < 0)
         {
             pageDelayMs = KlinePageDelayMs;
@@ -210,17 +224,27 @@ public class StConn : IDisposable
         ushort start = 0;
         while (all.Count < total)
         {
-            var resp = await GetKlineAsync(KlineType.Day, code, start, page, ct);
+            var resp = await GetKlineAsync(KlineType.Day, code, start, (ushort)page, ct);
             all.AddRange(resp.List);
             if (resp.List.Count < page)
             {
                 break; // 不足一页说明到头了
             }
-            start += page;
+            start += (ushort)page;
             if (pageDelayMs > 0)
             {
                 await Task.Delay(pageDelayMs, ct); // 页间间隔，防服务器踢线
             }
+        }
+        // 页按 start 递增回溯, 拼接后整体新→旧; 裁掉超出 total 的最旧尾部,
+        // 再统一排成时间升序（单页时服务器本就升序返回, 保持下游"末行=最新"语义）
+        if (all.Count > total)
+        {
+            all.RemoveRange(total, all.Count - total);
+        }
+        if (all.Count > 1)
+        {
+            all.Sort((a, b) => a.Time.CompareTo(b.Time));
         }
         return new KlineResp { Count = (ushort)all.Count, List = all };
     }

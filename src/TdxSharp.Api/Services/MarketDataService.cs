@@ -932,7 +932,9 @@ public class MarketDataService : IDisposable
     {
         var (code, exchange) = ParseSymbol(symbol);
         var total = start == null ? 800 : CountTradingDays(start.Value, end);
-        var timeoutSec = 20 + (total / 800 + 1) * 15;
+        // 页大小按品种自适应（指数/ETF 62/页防差值累加漂移），超时按页数估算
+        var pageSize = StConn.KlineDayPageSize(code);
+        var timeoutSec = 20 + (total / pageSize + 1) * 15;
         // 空帧防御（对齐 TdxQuant 失败容错语义）: 限流时日 K 返回合法空响应,
         // 重试一次; 仍空则该标的 0 行（TSP 侧单批失败隔离, 不阻断全市场遍历）。
         var t = await conn.GetKlineDayAllAsync(code, total, ct);
