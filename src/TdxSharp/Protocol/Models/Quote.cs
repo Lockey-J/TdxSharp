@@ -171,6 +171,25 @@ public static class QuoteMessage
             {
                 throw new InvalidDataException($"报价记录 {i}: 解码失败", d.Error!);
             }
+            // ETF 线上价格 ×1000 编码(厘级, 与 K 线解码 ÷1000 同一口径):
+            // 统一 ÷100 解码对 ETF 会大 10 倍(实测 510300 快照 40.88, 日K 4.09,
+            // 2026-12-08 全 ETF 样本一致)。只缩价格(昨收/现价/开高低/五档),
+            // 量额口径与股票一致不动。
+            if (Market.IsETF(Market.Abbr(sec.Exchange) + sec.Code))
+            {
+                // ÷10 后取整到小数点后 4 位: 消除浮点噪声(4.063000000000001),
+                // 同时统一 ETF 价格精度口径
+                k.Close = Math.Round(k.Close / 10, 4);
+                k.Last = Math.Round(k.Last / 10, 4);
+                k.Open = Math.Round(k.Open / 10, 4);
+                k.High = Math.Round(k.High / 10, 4);
+                k.Low = Math.Round(k.Low / 10, 4);
+                for (int lv = 0; lv < 5; lv++)
+                {
+                    sec.BuyLevel[lv].Price = Math.Round(sec.BuyLevel[lv].Price / 10, 4);
+                    sec.SellLevel[lv].Price = Math.Round(sec.SellLevel[lv].Price / 10, 4);
+                }
+            }
             resp.Add(sec);
         }
         return resp;
