@@ -993,6 +993,18 @@ public class MarketDataService : IDisposable
 
     private List<object>? _realtimeAllCache;
     private DateTime _realtimeAllCacheTime;
+    // 盘中最后一次快照抓取时刻(仅由扫描轮更新——扫描循环只在 9:15-15:05 运行)。
+    // 非盘中时段行情定格, 所有 timestamp 统一取该时刻: 避免盘外拉取/查询把时间
+    // 标成请求时刻(周末拉取标成周末), K线/分时时间轴与实际错位。
+    private DateTime _lastIntradayTs = DateTime.MinValue;
+
+    // 当日收盘快照落盘 (2026-12-10): 盘后首次组装成功时把最终快照落盘
+    // cache/realtime_closed.json; 周末/开市前的冷启动路径先读盘复用,
+    // 不再每次触发 9-14 秒全量同步拉取 (v6 冷启动路径的周末反复拉取隐患)。
+    private static readonly string ClosedSnapshotPath = Path.Combine(
+        AppContext.BaseDirectory, "cache", "realtime_closed.json");
+    private string? _closedSnapshotWrittenDate;
+    private int _closedSnapshotWriting = 0;
     private readonly SemaphoreSlim _realtimeAllGate = new(1, 1);
 
     /// <summary>realtime_all 组装缓存 TTL：跟随扫描周期（≤周期一半），保证客户端拿到的
@@ -1013,6 +1025,109 @@ public class MarketDataService : IDisposable
     /// </summary>
     public Task<CodeResp> DebugCodePageAsync(Exchange ex, ushort start, CancellationToken ct)
         => SendAsync(c => c.GetCodeAsync(ex, start, ct), ct, timeoutSec: 15);
+
+    /// <summary>
+    /// 盘后(15:05+)把当日最终快照落盘, 当日只写一次 (后台执行, 不阻塞响应)。
+    /// 供 <see cref="TryUseClosedSnapshot"/> 在周末/开市前复用。
+    /// </summary>
+    private void TryWriteClosedSnapshot(List<object> rows)
+    {
+        var today = DateTime.Now.ToString("yyyy-MM-dd");
+        if (IsInSession() || DateTime.Now.Hour < 15)
+        {
+            return; // 只在收盘后落盘(盘中/盘前不写)
+        }
+        if (_closedSnapshotWrittenDate == today)
+        {
+            return; // 当日已写
+        }
+        if (Interlocked.CompareExchange(ref _closedSnapshotWriting, 1, 0) != 0)
+        {
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(ClosedSnapshotPath)!);
+                var json = JsonSerializer.Serialize(new { date = today, rows });
+                File.WriteAllText(ClosedSnapshotPath, json);
+                _closedSnapshotWrittenDate = today;
+                _logger.LogInformation("当日收盘快照已落盘: {Date} {N} 行", today, rows.Count);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning("收盘快照落盘失败(忽略): {Msg}", e.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _closedSnapshotWriting, 0);
+            }
+        });
+    }
+
+    /// <summary>
+    /// 周末/开市前的收盘快照落盘复用: 读 cache/realtime_closed.json, 日期可用
+    /// (开市前→上一交易日; 周末→最近交易日; 盘后→当日)时直接作为 realtime_all
+    /// 结果, 跳过冷启动同步全量拉取(v6 原行为: 每次 9-14 秒且 2s TTL 过期反复触发)。
+    /// 注意行必须经 <see cref="JsonElementToRow"/> 转回字典——直接反序列化成
+    /// JsonElement 会让 SymOf 等 `is Dictionary` 模式匹配失效(与维表盘载同坑)。
+    /// </summary>
+    private bool TryUseClosedSnapshot()
+    {
+        try
+        {
+            if (!File.Exists(ClosedSnapshotPath))
+            {
+                return false;
+            }
+            using var doc = JsonDocument.Parse(File.ReadAllText(ClosedSnapshotPath));
+            var root = doc.RootElement;
+            var date = root.GetProperty("date").GetString();
+            if (string.IsNullOrEmpty(date))
+            {
+                return false;
+            }
+            var now = DateTime.Now;
+            var todayStr = now.ToString("yyyy-MM-dd");
+            var tod = now.TimeOfDay;
+            bool isTradingDay = now.DayOfWeek is >= DayOfWeek.Monday and <= DayOfWeek.Friday;
+            bool usable = isTradingDay
+                ? (tod < new TimeSpan(9, 15, 0) && date.CompareTo(todayStr) < 0)      // 开市前: 上一交易日收盘
+                  || (tod >= new TimeSpan(15, 5, 0) && date == todayStr)             // 盘后: 当日收盘
+                : date.CompareTo(todayStr) < 0;                                      // 周末: 最近交易日收盘
+            if (!usable)
+            {
+                return false;
+            }
+            var rowsEl = root.GetProperty("rows");
+            if (rowsEl.ValueKind != JsonValueKind.Array || rowsEl.GetArrayLength() < 3000)
+            {
+                return false;
+            }
+            var rows = new List<object>(rowsEl.GetArrayLength());
+            foreach (var e in rowsEl.EnumerateArray())
+            {
+                if (e.ValueKind == JsonValueKind.Object)
+                {
+                    rows.Add(JsonElementToRow(e));
+                }
+            }
+            if (rows.Count < 3000)
+            {
+                return false;
+            }
+            _realtimeAllCache = rows.OrderBy(r => SymOf(r) ?? "").ToList();
+            _realtimeAllCacheTime = DateTime.UtcNow;
+            _logger.LogInformation("使用收盘快照落盘复用: {Date} {N} 行, 跳过冷启动拉取", date, rows.Count);
+            return true;
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning("收盘快照落盘读取失败(忽略, 走冷启动): {Msg}", e.Message);
+            return false;
+        }
+    }
 
     public async Task<List<object>> GetRealtimeAllAsync(CancellationToken ct)
     {
@@ -1070,10 +1185,17 @@ public class MarketDataService : IDisposable
                     .ToList();
                 _realtimeAllCache = mergedList;
                 _realtimeAllCacheTime = DateTime.UtcNow;
+                TryWriteClosedSnapshot(mergedList);
                 // 后台拉取触发: 缓存已标 2s TTL, 过期后下一次调用会用后台新数据
                 TryStartBackgroundRealtimePull();
                 return mergedList;
             }
+        }
+
+        // 2.5 周末/开市前: 当日(或上一交易日)收盘快照落盘复用, 跳过 9-14s 冷启动拉取
+        if (TryUseClosedSnapshot())
+        {
+            return _realtimeAllCache!;
         }
 
         // 3. 冷启动(无订阅池缓存/非交易日) → 同步拉取(gate 保护, 原逻辑)
@@ -1148,7 +1270,9 @@ public class MarketDataService : IDisposable
             }
             // 固定按 symbol 排序返回
             _realtimeAllCacheTime = DateTime.UtcNow;
-            return list.OrderBy(r => SymOf(r) ?? "").ToList();
+            var sorted = list.OrderBy(r => SymOf(r) ?? "").ToList();
+            TryWriteClosedSnapshot(sorted); // 冷启动产物也落盘(合并路径只在有订阅池缓存时走)
+            return sorted;
         }
         finally
         {
@@ -1280,7 +1404,7 @@ public class MarketDataService : IDisposable
 
     public async Task<List<object>> GetRealtimeAsync(string[] symbols, CancellationToken ct)
     {
-        var ts = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        var ts = TimestampForQuote();
         // v2 快照缓存优先 (2026-11-30): depth5 修复轮与 realtime_all 后台拉取顺带
         // 缓存全市场行情(3s 内新鲜), 命中直接组装——零连接请求, 避开与 intraday
         // 分钟批量拉取抢 slot 的排队(卡 111-186s 的根因)。未命中/过期走实时专用池兜底。
@@ -1643,7 +1767,7 @@ public class MarketDataService : IDisposable
         }
         // TSP depth5 契约: 数量单位手, 1 档→5 档排列, timestamp 毫秒 Unix 时间戳
         // (YAML 源层 _normalize_depth_levels 消费 asks/bids 数组对, timestamp 备用)
-        var depthTs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        var depthTs = TimestampForQuote();
         var list = new List<object>();
         foreach (var kv in quoteByCode)
         {
@@ -1935,6 +2059,7 @@ public class MarketDataService : IDisposable
                             if (aggItems.Count > 0)
                             {
                                 FeedAggBatch(aggItems, ts);
+                                _lastIntradayTs = ts; // 盘中最后快照时刻(供盘外 timestamp 复用)
                                 lock (_intradayQuotesLock)
                                 {
                                     foreach (var (sym, q) in quoteItems)
@@ -2101,6 +2226,50 @@ public class MarketDataService : IDisposable
         var n = DateTime.Now;
         return n.DayOfWeek is >= DayOfWeek.Monday and <= DayOfWeek.Friday
             && n.Hour * 60 + n.Minute is >= 555 and <= 905; // 9:15-15:05
+    }
+
+    /// <summary>
+    /// 行情 timestamp 生成规则 (2026-12-10): 盘中(9:15-15:05)用当前抓取时刻;
+    /// 非盘中用盘中最后一次快照时刻——内存值在(服务跨盘外运行)时精确到秒,
+    /// 重启后丢失则确定性推算最近交易时段收盘时刻 15:00:00(周末/节假日取
+    /// 上一交易日)。行情盘外定格, timestamp 标成请求时刻会让 K线/分时的
+    /// 时间轴与实际行情时间不符(周末拉取会标成周末)。
+    /// </summary>
+    private long TimestampForQuote()
+    {
+        DateTime t;
+        if (IsInSession())
+        {
+            t = DateTime.Now;
+        }
+        else if (_lastIntradayTs != DateTime.MinValue)
+        {
+            t = _lastIntradayTs;
+        }
+        else
+        {
+            t = LastClosedSessionTs();
+        }
+        return new DateTimeOffset(t).ToUnixTimeMilliseconds();
+    }
+
+    /// <summary>最近一个已完结交易时段的收盘时刻(15:00:00): 今天为交易日且
+    /// 已过收盘 → 今天; 否则向前找最近的工作日。周末/节假日取节前交易日,
+    /// 行情定格于节前收盘, 语义一致。</summary>
+    private static DateTime LastClosedSessionTs()
+    {
+        var now = DateTime.Now;
+        var d = now.Date;
+        if (!(d.DayOfWeek is >= DayOfWeek.Monday and <= DayOfWeek.Friday) || now.TimeOfDay < new TimeSpan(15, 5, 0))
+        {
+            // 今天非交易日或未收盘: 向前找最近的工作日
+            d = d.AddDays(-1);
+            while (d.DayOfWeek is < DayOfWeek.Monday or > DayOfWeek.Friday)
+            {
+                d = d.AddDays(-1);
+            }
+        }
+        return d.AddHours(15);
     }
 
     /// <summary>
