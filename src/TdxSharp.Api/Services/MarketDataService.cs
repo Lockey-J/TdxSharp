@@ -1167,7 +1167,11 @@ public class MarketDataService : IDisposable
     /// 永远拿不到指数, 指数卡片退到日K兜底(深证成指官方 3 位小数, 日K/快照两
     /// 链路恒差 0.03, 卡片 10768.207 与通达信行情页 10768.18 不一致)。
     /// 把指数并入扫描轮/后台修复轮/冷启动的标的池: 指数维表内存缓存就绪时
-    /// (启动时由磁盘缓存填充)返回全部指数代码; 未就绪返回空(不触发网络拉取)。
+    /// (启动时由磁盘缓存填充)返回交易所官方指数代码; 未就绪返回空(不触发网络拉取)。
+    /// (2026-12-10) 只保留交易所官方指数(SH 000xxx / SZ 399xxx / BJ 899xxx):
+    /// 指数维表含 1119 个通达信板块指数(880/881/882)与 999999.SH(上证指数
+    /// 通达信别名), 它们混进 realtime_all 后污染 TSP 个股行情统计(看板个股
+    /// 总数 5586→6692), TSP 侧仅按前缀过滤 000.SH/399.SZ 拦不住 880 开头。
     /// </summary>
     private List<string> IndexSweepCodes()
     {
@@ -1176,11 +1180,26 @@ public class MarketDataService : IDisposable
         {
             return new List<string>();
         }
-        var codes = new List<string>(idx.Count);
+        var codes = new List<string>(554);
         foreach (var row in idx)
         {
             var sym = RowStr(row, "symbol");
-            if (!string.IsNullOrWhiteSpace(sym))
+            if (string.IsNullOrWhiteSpace(sym))
+            {
+                continue;
+            }
+            var dot = sym.IndexOf('.');
+            if (dot <= 0)
+            {
+                continue;
+            }
+            var code = sym[..dot];
+            var ex = sym[(dot + 1)..];
+            var isOfficialIndex =
+                (ex == "SH" && code.StartsWith("000")) ||
+                (ex == "SZ" && code.StartsWith("399")) ||
+                (ex == "BJ" && code.StartsWith("899"));
+            if (isOfficialIndex)
             {
                 codes.Add(sym);
             }
